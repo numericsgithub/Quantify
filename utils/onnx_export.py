@@ -406,6 +406,15 @@ def export_onnx_with_io(
         dummy_input = dummy_input[0]
     else:
         extra_inputs = {}
+    # Several outputs (e.g. a recurrent step returning its new state): the
+    # first is the reference output, the others are embedded by output name.
+    extra_outputs = {}
+    if isinstance(dummy_output, (tuple, list)):
+        outs = [getattr(t, "value", t) for t in dummy_output]
+        names = list(export_kwargs.get("output_names") or [])
+        names += [f"output_{i}" for i in range(len(names), len(outs))]
+        extra_outputs = {n: t.detach().cpu().numpy() for n, t in zip(names[1:], outs[1:])}
+        dummy_output = outs[0]
     dummy_input_np = dummy_input.detach().cpu().numpy()
     dummy_output_np = dummy_output.detach().cpu().numpy()
 
@@ -421,6 +430,8 @@ def export_onnx_with_io(
         _embed_as_metadata(onnx_model, dummy_input_np, dummy_output_np)
         for n, arr in extra_inputs.items():
             _embed_as_metadata_extra(onnx_model, n, arr)
+        for n, arr in extra_outputs.items():
+            _embed_as_metadata_extra(onnx_model, n, arr, kind="output")
     elif embed_mode == "initializer":
         _embed_as_initializer(onnx_model, dummy_input_np, dummy_output_np)
     else:
@@ -482,15 +493,17 @@ def _embed_as_metadata(
     _add("dummy_output_dtype", str(out.dtype))
 
 
-def _embed_as_metadata_extra(onnx_model: onnx.ModelProto, name: str, arr: np.ndarray) -> None:
-    """Reference tensor for an additional (2nd, 3rd, ...) graph input."""
+def _embed_as_metadata_extra(onnx_model: onnx.ModelProto, name: str, arr: np.ndarray,
+                             kind: str = "input") -> None:
+    """Reference tensor for an additional (2nd, 3rd, ...) graph input or
+    output (`kind`), stored under `dummy_<kind>[<name>]`."""
     for suffix, value in (
         ("", base64.b64encode(arr.tobytes()).decode("utf-8")),
         ("_shape", str(list(arr.shape))),
         ("_dtype", str(arr.dtype)),
     ):
         prop = onnx_model.metadata_props.add()
-        prop.key = f"dummy_input[{name}]{suffix}"
+        prop.key = f"dummy_{kind}[{name}]{suffix}"
         prop.value = value
 
 

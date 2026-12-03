@@ -1,0 +1,130 @@
+"""
+Tests for `models/qwen3_5_gated_deltanet.py`: the fixed-point Qwen3.5 Gated
+DeltaNet decoder layer in recurrent (one token per step) form, on a tiny
+random configuration (no checkpoint / transformers needed).
+"""
+
+import os
+import tempfile
+
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+from models.qwen3_5_gated_deltanet import QuantGatedDeltaNetDecoderStep
+from quantizers.manager import QuantizerManager
+from tests.onnx_run import run_onnx
+from utils.onnx_export import export_onnx_with_io, load_memory_inputs
+
+H, NH, D, K, I = 32, 2, 8, 4, 48
+
+
+def _model(**kw):
+    QuantizerManager().reset()
+    torch.manual_seed(0)
+    m = QuantGatedDeltaNetDecoderStep(hidden_size=H, num_heads=NH, head_dim=D, conv_kernel=K,
+                                      intermediate_size=I, **kw)
+    with torch.no_grad():
+        for name, p in m.named_parameters():
+            if name.endswith("weight") and p.dim() > 1:
+                p.normal_(0, 0.2)
+        m.input_layernorm.weight.uniform_(-0.2, 0.2)
+        m.post_attention_layernorm.weight.uniform_(-0.2, 0.2)
+        m.attn_norm.weight.uniform_(0.8, 1.2)
+        m.dt_bias.uniform_(-2, 2)
+        m.A.uniform_(0.5, 8)
+    return m
+
+
+def _rms(x, w, eps, plus_one):
+    y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps)
+    return y * ((1 + w) if plus_one else w)
+
+
+def _reference(m, x_seq, eps=1e-6):
+    """Float Qwen3.5 linear-attention decoder layer, written from the
+    transformers reference (causal conv + recurrent gated delta rule)."""
+    T = x_seq.shape[1]
+    W = {n: p.detach() for n, p in m.named_parameters()}
+    h = _rms(x_seq, W["input_layernorm.weight"], eps, True)
+    qkv = h @ W["in_proj_qkv.weight"].T
+    conv = F.conv1d(F.pad(qkv.transpose(1, 2), (K - 1, 0)), W["conv1d.weight"], groups=qkv.shape[-1])
+    mixed = F.silu(conv).transpose(1, 2)
+    q, k, v = torch.split(mixed, [NH * D, NH * D, NH * D], dim=-1)
+    q, k, v = (t.reshape(1, T, NH, D) for t in (q, k, v))
+    q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) / D ** 0.5
+    k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
+    beta = torch.sigmoid(h @ W["in_proj_b.weight"].T)
+    g = -W["A"] * F.softplus(h @ W["in_proj_a.weight"].T + W["dt_bias"])
+    S = torch.zeros(1, NH, D, D)
+    outs = []
+    for t in range(T):
+        S = S * g[:, t].exp()[..., None, None]
+        kv = (S * k[:, t].unsqueeze(-1)).sum(-2)
+        delta = (v[:, t] - kv) * beta[:, t].unsqueeze(-1)
+        S = S + k[:, t].unsqueeze(-1) * delta.unsqueeze(-2)
+        outs.append((S * q[:, t].unsqueeze(-1)).sum(-2))
+    core = torch.stack(outs, 1)
+    z = (h @ W["in_proj_z.weight"].T).reshape(1, T, NH, D)
+    o = (_rms(core, W["attn_norm.weight"], eps, False) * F.silu(z)).reshape(1, T, -1)
+    x1 = x_seq + o @ W["out_proj.weight"].T
+    h2 = _rms(x1, W["post_attention_layernorm.weight"], eps, True)
+    mlp = (F.silu(h2 @ W["gate_proj.weight"].T) * (h2 @ W["up_proj.weight"].T)) @ W["down_proj.weight"].T
+    return x1 + mlp
+
+
+def test_float_path_matches_reference():
+    m = _model()
+    QuantizerManager().disable_quantization()
+    x = torch.randn(1, 12, H)
+    with torch.no_grad():
+        y = m.eval().run_sequence(x)
+    assert torch.allclose(y, _reference(m, x), atol=1e-5, rtol=1e-4)
+
+
+def _calibrated(**kw):
+    m = _model(**kw)
+    mgr = QuantizerManager()
+    mgr.disable_quantization()
+    x = torch.randn(1, 24, H)
+    with torch.no_grad():
+        _, steps = m.eval().run_sequence(x, collect=True)
+        mgr.enable_quantization()
+        m.train()
+        m(*[torch.cat([s[i] for s in steps]) for i in range(3)])
+    return m.eval(), x
+
+
+def test_fixed_point_close_to_float():
+    m, x = _calibrated(token_bits=24, weight_bits=16, state_bits=32)
+    with torch.no_grad():
+        y = m.run_sequence(x)
+    ref = _reference(m, x)
+    upd, upd_ref = y - x, ref - x
+    assert (upd - upd_ref).norm() / upd_ref.norm() < 0.02
+
+
+def test_step_export_marks_state_as_memory_and_matches_torch():
+    m, x = _calibrated(token_bits=24, weight_bits=16, state_bits=32)
+    conv, ssm = m.initial_state(1)
+    with torch.no_grad():
+        for t in range(4):
+            _, conv, ssm = m(x[:, t], conv, ssm)
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "step.onnx")
+        model = export_onnx_with_io(
+            m, (x[:, 4], conv, ssm), path,
+            input_names=["x", "conv_state", "ssm_state"],
+            output_names=["y", "conv_state_out", "ssm_state_out"],
+            memory_inputs={"conv_state": "conv_state_out", "ssm_state": "ssm_state_out"},
+            canonical_checks="warn")
+        ops = [n.op_type for n in model.graph.node]
+        assert ops.count("RMSNorm") == 5
+        assert load_memory_inputs(model) == {"conv_state": "conv_state_out", "ssm_state": "ssm_state_out"}
+        out = run_onnx(path, {"x": x[:, 4].double().numpy(), "conv_state": conv.double().numpy(),
+                              "ssm_state": ssm.double().numpy()})
+    # The export runs in float64 (pitfall #27); compare against torch in float64.
+    with torch.no_grad():
+        expected = [t.numpy() for t in m.double()(x[:, 4].double(), conv.double(), ssm.double())]
+    for o, e in zip(out, expected):
+        assert np.allclose(o, e, rtol=0, atol=1e-9), float(np.abs(o - e).max())

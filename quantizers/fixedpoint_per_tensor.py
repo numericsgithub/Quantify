@@ -596,6 +596,13 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
         taken from the data. Used where the consumer has a fixed signed
         datapath regardless of the data, like `QuantRMSNorm`
         (`quantizers/rmsnorm.py`). Default False.
+    max_clip_pct : Optional[float]
+        Overrides the role's clipping ceiling (`_MAX_CLIP_PCT_BY_ROLE`:
+        weights 15%, biases 0%) for the unique-count LSB search used by
+        weights/biases. `None` (default) keeps the role's ceiling. Large
+        weight matrices with outliers (e.g. LLM projections) at high bit-width
+        need a low ceiling: maximising unique codes would otherwise pick a
+        fine grid that saturates up to 15% of the weights -- the outliers.
     """
 
     def __init__(
@@ -610,6 +617,7 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
         lsb_floor_link: Optional["LsbFloorLink"] = None,
         constant_ok: bool = False,
         force_signed: bool = False,
+        max_clip_pct: Optional[float] = None,
     ):
         # clipped_ste is stored by BaseQuantizer (shared by all quantizers).
         super().__init__(bit_width=bit_width, clipped_ste=clipped_ste)
@@ -623,6 +631,7 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
         self.lsb_floor_link = lsb_floor_link
         self.constant_ok = constant_ok
         self.force_signed = force_signed
+        self.max_clip_pct = max_clip_pct
 
         # Register search results as buffers to ensure they are serialized in state_dict
         self.register_buffer('search_result_is_signed', torch.tensor(signed, dtype=torch.bool))
@@ -660,7 +669,8 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
             self.rounding_mode,
             self.narrow_range,
             prefer_high_lsb=(self.quantizer_role == "activation"),
-            max_clip_pct=_MAX_CLIP_PCT_BY_ROLE.get(self.quantizer_role),
+            max_clip_pct=(self.max_clip_pct if self.max_clip_pct is not None
+                          else _MAX_CLIP_PCT_BY_ROLE.get(self.quantizer_role)),
             max_abs_value=self.max_abs_value,
             min_lsb=(self.lsb_floor_link.lsb_floor()
                      if self.lsb_floor_link is not None else None),

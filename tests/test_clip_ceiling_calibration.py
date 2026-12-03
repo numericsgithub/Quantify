@@ -241,3 +241,29 @@ class TestBrevitasInjectorWiring:
         lsb = int(tq.search_result_lsb.item())
         signed = bool(tq.search_result_is_signed.item())
         assert _clip_pct(layer.bias.detach(), lsb, tq.bit_width, signed) == 0.0
+
+
+def test_max_clip_pct_overrides_role_ceiling():
+    """A weight tensor with a few large outliers: the role's 15% ceiling lets
+    the unique-count search saturate them; max_clip_pct=0 keeps every one."""
+    torch.manual_seed(0)
+    w = torch.randn(4000) * 0.02
+    w[:200] = torch.randn(200).sign() * 0.4  # 5% outliers
+
+    def clipped(q):
+        q.train()
+        out = q(w)[0]
+        return float(((out - w).abs() > 2.0 ** q._lsb_value).float().mean())
+
+    role_default = FixedPointPerTensorQuantizer(bit_width=16, quantizer_role="weight")
+    no_clip = FixedPointPerTensorQuantizer(bit_width=16, quantizer_role="weight", max_clip_pct=0.0)
+    assert clipped(role_default) > 0.01
+    assert clipped(no_clip) == 0.0
+
+
+def test_max_clip_pct_reaches_quantizer_through_injector():
+    import brevitas.nn as qnn
+    layer = qnn.QuantLinear(8, 8, bias=False, weight_quant=FixedPointPerTensorWeightQuant,
+                            weight_max_clip_pct=0.0)
+    q = next(m for m in layer.modules() if isinstance(m, FixedPointPerTensorQuantizer))
+    assert q.max_clip_pct == 0.0

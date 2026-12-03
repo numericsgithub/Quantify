@@ -1,0 +1,235 @@
+"""
+Fixed-point Qwen3.5 Gated DeltaNet decoder layer, one token per step.
+
+Re-implements a `linear_attention` decoder layer of Qwen3.5 (e.g. layer 0 of
+Qwen3.5-0.8B: hidden 1024, 16 key / 16 value heads of 128, conv kernel 4, MLP
+3584) with Quantify fixed-point quantizers on every tensor, in the recurrent
+form a hardware implementation streams tokens with:
+
+    (x_t, conv_state, ssm_state) -> (y_t, conv_state', ssm_state')
+
+    h      = RMSNorm_(1+w)(x)                                    QuantRMSNorm, gamma_plus_one
+    qkv    = conv1d_causal(in_proj_qkv(h)) -> SiLU               window = [conv_state, new]
+    q, k   = l2norm(q) / sqrt(dk), l2norm(k)                     QuantRMSNorm, frozen gamma
+    beta   = sigmoid(in_proj_b(h))
+    decay  = exp(-exp(A_log) * softplus(in_proj_a(h) + dt_bias))
+    S      = decay * S
+    delta  = (v - S^T k) * beta
+    S      = S + k delta^T
+    o      = RMSNorm_w(S^T q) * SiLU(in_proj_z(h))               QuantRMSNorm (gated norm)
+    x1     = x + out_proj(o)
+    y      = x1 + down(SiLU(gate(RMSNorm_(1+w)(x1))) * up(.))    QuantRMSNorm, gamma_plus_one
+
+l2norm(v) = v / sqrt(sum v^2 + eps) is an RMSNorm with eps/N and gain 1/sqrt(N),
+so q (with its extra 1/sqrt(dk)) and k reuse `QuantRMSNorm` with frozen gains
+1/dk and 1/sqrt(dk).
+
+The state goes through ONE quantizer on the way in and on the way out
+(`ssm_state_quant`, `qkv_quant` for the conv window), so the exported state
+registers have a single format. softplus and exp have no Quantify equivalent:
+the decay gate exp(-A * softplus(dt)) is one fused elementwise function between
+two fixed-point quantizers (a per-head lookup table in hardware) and exports as
+plain `Softplus`/`Mul`/`Exp`.
+
+`load_qwen3_5_layer(path, layer_idx)` builds the layer from a Qwen3.5
+safetensors checkpoint.
+"""
+
+from typing import Dict, Optional, Tuple
+
+import brevitas.nn as qnn
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from quantizers import FixedPointPerTensorActivationQuant, FixedPointPerTensorWeightQuant
+from quantizers.activations import QuantSigmoid, QuantSiLU
+from quantizers.fixedpoint_per_tensor import FixedPointPerTensorQuantizer, RoundingMode
+from quantizers.layers import QuantConv1d
+from quantizers.rmsnorm import QuantRMSNorm
+
+
+def _act(bits: int) -> qnn.QuantIdentity:
+    return qnn.QuantIdentity(act_quant=FixedPointPerTensorActivationQuant, bit_width=bits,
+                             return_quant_tensor=False)
+
+
+def _linear(n_in: int, n_out: int, weight_bits: int, clip_pct: float) -> qnn.QuantLinear:
+    return qnn.QuantLinear(n_in, n_out, bias=False, weight_quant=FixedPointPerTensorWeightQuant,
+                           weight_bit_width=weight_bits, weight_max_clip_pct=clip_pct,
+                           return_quant_tensor=False)
+
+
+def _constant_quant(bits: int) -> FixedPointPerTensorQuantizer:
+    return FixedPointPerTensorQuantizer(bit_width=bits, rounding_mode=RoundingMode.ROUND,
+                                        quantizer_role="weight", constant_ok=True)
+
+
+class QuantGatedDeltaNetDecoderStep(nn.Module):
+    """One token through a Qwen3.5 linear-attention decoder layer, fixed point.
+
+    token_bits : width of every per-token activation (hidden states, projections, gates)
+    weight_bits : width of the projection / conv weights (per tensor)
+    state_bits : width of the recurrent state and of the products inside the delta rule
+    """
+
+    def __init__(self, hidden_size: int = 1024, num_heads: int = 16, head_dim: int = 128,
+                 conv_kernel: int = 4, intermediate_size: int = 3584, eps: float = 1e-6,
+                 token_bits: int = 24, weight_bits: int = 16, state_bits: int = 32,
+                 weight_clip_pct: float = 0.0):
+        super().__init__()
+        self.hidden_size, self.num_heads, self.head_dim = hidden_size, num_heads, head_dim
+        self.conv_kernel = conv_kernel
+        key_dim = value_dim = num_heads * head_dim
+        self.key_dim, self.value_dim = key_dim, value_dim
+        self.conv_dim = 2 * key_dim + value_dim
+        tb, wb, sb, wc = token_bits, weight_bits, state_bits, weight_clip_pct
+
+        self.token_quant = _act(tb)
+        self.input_layernorm = QuantRMSNorm(hidden_size, eps, gamma_plus_one=True, bit_width=tb)
+
+        self.in_proj_qkv = _linear(hidden_size, self.conv_dim, wb, wc)
+        self.qkv_quant = _act(tb)                     # also the conv-window state format
+        self.in_proj_z = _linear(hidden_size, value_dim, wb, wc)
+        self.in_proj_b = _linear(hidden_size, num_heads, wb, wc)
+        self.in_proj_a = _linear(hidden_size, num_heads, wb, wc)
+        self.a_quant = _act(tb)
+
+        self.conv1d = QuantConv1d(self.conv_dim, self.conv_dim, conv_kernel, groups=self.conv_dim,
+                                  bias=False, weight_quant=FixedPointPerTensorWeightQuant,
+                                  weight_bit_width=wb, weight_max_clip_pct=wc, return_quant_tensor=False)
+        self.conv_act = QuantSiLU(bit_width=tb)
+
+        self.q_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb)
+        self.k_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb)
+        with torch.no_grad():
+            self.q_norm.weight.fill_(1.0 / head_dim)
+            self.k_norm.weight.fill_(head_dim ** -0.5)
+        self.q_norm.weight.requires_grad_(False)
+        self.k_norm.weight.requires_grad_(False)
+
+        self.beta_act = QuantSigmoid(bit_width=tb)
+        # decay = exp(-A * softplus(a + dt_bias)), A = exp(A_log)
+        self.dt_bias = nn.Parameter(torch.ones(num_heads))
+        self.dt_bias_quant = _constant_quant(tb)
+        self.A = nn.Parameter(torch.ones(num_heads))
+        self.A_quant = _constant_quant(tb)
+        self.dt_quant = _act(tb)
+        self.decay_quant = _act(tb)
+
+        self.ssm_state_quant = _act(sb)               # recurrent state, in and out
+        self.decayed_state_quant = _act(sb)
+        self.kv_mem_quant = _act(sb)
+        self.delta_quant = _act(sb)
+        self.core_out_quant = _act(tb)
+
+        self.attn_norm = QuantRMSNorm(head_dim, eps, bit_width=tb)
+        self.z_act = QuantSiLU(bit_width=tb)
+        self.gated_quant = _act(tb)
+        self.out_proj = _linear(value_dim, hidden_size, wb, wc)
+        self.attn_out_quant = _act(tb)
+        self.residual1_quant = _act(tb)
+
+        self.post_attention_layernorm = QuantRMSNorm(hidden_size, eps, gamma_plus_one=True, bit_width=tb)
+        self.gate_proj = _linear(hidden_size, intermediate_size, wb, wc)
+        self.up_proj = _linear(hidden_size, intermediate_size, wb, wc)
+        self.mlp_act = QuantSiLU(bit_width=tb)
+        self.up_quant = _act(tb)
+        self.mlp_mul_quant = _act(tb)
+        self.down_proj = _linear(intermediate_size, hidden_size, wb, wc)
+        self.down_quant = _act(tb)
+        self.residual2_quant = _act(tb)
+
+    def initial_state(self, batch: int = 1, device=None) -> Tuple[torch.Tensor, torch.Tensor]:
+        conv = torch.zeros(batch, self.conv_dim, self.conv_kernel - 1, device=device)
+        ssm = torch.zeros(batch, self.num_heads, self.head_dim, self.head_dim, device=device)
+        return conv, ssm
+
+    def forward(self, x: torch.Tensor, conv_state: torch.Tensor, ssm_state: torch.Tensor):
+        """x [B, hidden], conv_state [B, conv_dim, K-1], ssm_state [B, heads, dk, dv]."""
+        nh, d = self.num_heads, self.head_dim
+        x = self.token_quant(x)
+        h = self.input_layernorm(x)
+
+        # causal depthwise conv over [previous K-1 projections, this one]
+        qkv_new = self.qkv_quant(self.in_proj_qkv(h))
+        window = torch.cat([self.qkv_quant(conv_state), qkv_new.unsqueeze(-1)], dim=-1)
+        mixed = self.conv_act(self.conv1d(window)).squeeze(-1)
+        q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        q = self.q_norm(q.reshape(-1, nh, d))
+        k = self.k_norm(k.reshape(-1, nh, d))
+        v = v.reshape(-1, nh, d)
+
+        beta = self.beta_act(self.in_proj_b(h))
+        dt = self.dt_quant(self.a_quant(self.in_proj_a(h)) + self.dt_bias_quant(self.dt_bias)[0])
+        # One elementwise function per head (a lookup table in hardware). The
+        # intermediate g = -A*softplus(dt) spans ~[-1e4, 0] while decay needs
+        # its values near 0 resolved finely, so g is deliberately not quantized.
+        decay = self.decay_quant(torch.exp(-self.A_quant(self.A)[0] * F.softplus(dt)))
+
+        # gated delta rule, one step
+        state = self.decayed_state_quant(self.ssm_state_quant(ssm_state) * decay[..., None, None])
+        kv_mem = self.kv_mem_quant((state * k.unsqueeze(-1)).sum(dim=-2))
+        delta = self.delta_quant((v - kv_mem) * beta.unsqueeze(-1))
+        state = self.ssm_state_quant(state + k.unsqueeze(-1) * delta.unsqueeze(-2))
+        core = self.core_out_quant((state * q.unsqueeze(-1)).sum(dim=-2))
+
+        z = self.z_act(self.in_proj_z(h)).reshape(-1, nh, d)
+        o = self.gated_quant(self.attn_norm(core) * z).reshape(-1, self.value_dim)
+        x1 = self.residual1_quant(x + self.attn_out_quant(self.out_proj(o)))
+
+        h2 = self.post_attention_layernorm(x1)
+        m = self.mlp_mul_quant(self.mlp_act(self.gate_proj(h2)) * self.up_quant(self.up_proj(h2)))
+        y = self.residual2_quant(x1 + self.down_quant(self.down_proj(m)))
+        return y, window[..., 1:], state
+
+    def run_sequence(self, x_seq: torch.Tensor, conv_state: Optional[torch.Tensor] = None,
+                     ssm_state: Optional[torch.Tensor] = None, collect: bool = False):
+        """x_seq [B, T, hidden] -> y [B, T, hidden] (states start at 0). With
+        `collect`, also returns the per-step inputs (x, conv_state, ssm_state)."""
+        b = x_seq.shape[0]
+        if conv_state is None:
+            conv_state, ssm_state = self.initial_state(b, x_seq.device)
+        ys, inputs = [], []
+        for t in range(x_seq.shape[1]):
+            if collect:
+                inputs.append((x_seq[:, t].clone(), conv_state.clone(), ssm_state.clone()))
+            y, conv_state, ssm_state = self(x_seq[:, t], conv_state, ssm_state)
+            ys.append(y)
+        out = torch.stack(ys, dim=1)
+        return (out, inputs) if collect else out
+
+
+def qwen3_5_layer_weights(path: str, layer_idx: int = 0) -> Dict[str, torch.Tensor]:
+    """Float32 weights of one decoder layer from a Qwen3.5 safetensors file."""
+    from safetensors import safe_open
+    prefix = f"model.language_model.layers.{layer_idx}."
+    with safe_open(path, "pt") as f:
+        return {k[len(prefix):]: f.get_tensor(k).float() for k in f.keys() if k.startswith(prefix)}
+
+
+def load_qwen3_5_layer(path: str, layer_idx: int = 0, **kwargs) -> QuantGatedDeltaNetDecoderStep:
+    """Build the fixed-point step module for a linear-attention layer of a
+    Qwen3.5 checkpoint (hidden 1024 / 16 heads of 128 / MLP 3584 for 0.8B)."""
+    w = qwen3_5_layer_weights(path, layer_idx)
+    if "linear_attn.A_log" not in w:
+        raise ValueError(f"layer {layer_idx} is not a linear-attention (Gated DeltaNet) layer")
+    nh = w["linear_attn.A_log"].numel()
+    d = w["linear_attn.norm.weight"].numel()
+    hidden = w["input_layernorm.weight"].numel()
+    m = QuantGatedDeltaNetDecoderStep(
+        hidden_size=hidden, num_heads=nh, head_dim=d,
+        conv_kernel=w["linear_attn.conv1d.weight"].shape[-1],
+        intermediate_size=w["mlp.gate_proj.weight"].shape[0], **kwargs)
+    with torch.no_grad():
+        m.input_layernorm.weight.copy_(w["input_layernorm.weight"])
+        m.post_attention_layernorm.weight.copy_(w["post_attention_layernorm.weight"])
+        for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
+            getattr(m, name).weight.copy_(w[f"linear_attn.{name}.weight"])
+        m.conv1d.weight.copy_(w["linear_attn.conv1d.weight"])
+        m.dt_bias.copy_(w["linear_attn.dt_bias"])
+        m.A.copy_(w["linear_attn.A_log"].exp())
+        m.attn_norm.weight.copy_(w["linear_attn.norm.weight"])
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            getattr(m, name).weight.copy_(w[f"mlp.{name}.weight"])
+    return m

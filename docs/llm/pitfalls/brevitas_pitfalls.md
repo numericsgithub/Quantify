@@ -373,3 +373,16 @@ Note what did *not* need to change: the calibration **algorithm**. This is still
 - Export: one `Quantify::RMSNorm(x, gamma)` node carrying the generics plus derived RTL constants (`eext`, `neps`, `cf`, `c_sqn`, `max_magnitude`), between FixedPointQuant nodes. Export requires calibrated quantizers. The embedded function body is the same int64 algorithm; it must not use integer `Div` (the reference evaluator runs it through float64, inexact above 2^53) -- right shifts are `BitShift` on uint64, masks are `Mod`. `RMSNormFn.forward` pauses the TorchScript tracer while computing (the exporter's peephole pass crashes on traced int64 shift code); the node is fully defined by `symbolic()`.
 
 **Verification:** `tests/test_quant_rmsnorm.py` -- golden vectors from the TF reference `rmsnorm_tf_fast.py` (`tests/rmsnorm_tf_golden.json`: RTL defaults, saturation, negative fractional bits, zero rows), an independent big-int reference (isqrt / floor division / RNE), the ONNX function body against the golden vectors, export structure and ONNX == torch.
+
+## 29. LLM Layers: the 15% Weight Clip Ceiling Saturates the Outliers, and 16-Bit Activations Run Out of Range
+
+**When this happens:** Post-training quantization of a transformer / linear-attention layer (e.g. `models/qwen3_5_gated_deltanet.py`, Qwen3.5-0.8B layer 0) with Quantify's default fixed-point quantizers.
+
+**The Problem:** Two defaults that suit small CNNs fail on LLM layers, measured stage by stage (same float inputs, float vs fixed point):
+- **Weights.** The weight rule maximises the number of distinct codes and accepts up to 15% clipped weights. On a 6144x1024 projection with outliers that picks a fine grid that saturates the largest weights -- exactly the ones that matter: `in_proj_qkv` had 6.8% error (23 dB) at 12 AND at 16 bits (more bits did not help). With `max_clip_pct=0` the same 16-bit projection is at 84 dB.
+- **Activations.** Coverage-first activation quantizers must cover the largest value in the batch; LLM activations have a few huge outliers, so at 16 bits the typical values get a coarse grid (gated output 30 dB, MLP ~19 dB). 24-bit tokens fix it.
+- **Wide-range intermediates of a fused nonlinearity.** Quantizing `g = -exp(A_log) * softplus(dt)` (range ~[-1e4, 0]) before `exp(g)` destroys the decay values near 1 that carry the long memory. Quantize only the input and the output of the fused elementwise function (a per-head lookup table in hardware).
+
+**How to Prevent It:** `FixedPointPerTensorQuantizer(max_clip_pct=...)` overrides the role's ceiling (injector kwarg: `QuantLinear(..., weight_max_clip_pct=0.0)`). For LLM layers use `max_clip_pct=0`, 16-bit weights and 24-bit tokens: Qwen3.5-0.8B layer 0 at tokens 24 / weights 16 / state 32 bits reaches 61.5 dB on the layer's update over 256 recurrent tokens and leaves the full model's perplexity unchanged (23.528 -> 23.528); 24/12/32 gives 35 dB, 16/16/24 gives 23 dB (perplexity still within noise). Calibrate a recurrent layer on the inputs of ALL steps of a float run fed as one batch (`run_sequence(collect=True)`), not on the first token -- otherwise the state quantizers calibrate on an all-zero state.
+
+**Verification:** `tests/test_clip_ceiling_calibration.py::test_max_clip_pct_*`, `tests/test_qwen3_5_gated_deltanet.py`, `scripts/qwen35_layer0_fixed_point.py`.
