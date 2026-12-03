@@ -3,7 +3,7 @@ Make exported Quantify ONNX models self-contained and executable with
 vanilla ONNX Runtime -- no custom op registration required.
 
 The custom `Quantify::*` nodes this project emits (`FixedPointQuant`,
-`CoefficientQuant`, `FloatingPointQuant`, `Dense`, and the activations `Relu`, `Relu6`,
+`CoefficientQuant`, `FloatingPointQuant`, `Dense`, `RMSNorm`, and the activations `Relu`, `Relu6`,
 `Sigmoid`, `Tanh`, `SiLU`, `GELU`, `LeakyRelu`, `Softmax`, `HardSwish`,
 `HardSigmoid`) exist purely to
 preserve exact quantization semantics in the exported graph for inspection
@@ -443,8 +443,223 @@ def _build_hard_sigmoid_function() -> onnx.FunctionProto:
     )
 
 
+# ---------------------------------------------------------------------------
+# Quantify::RMSNorm
+# ---------------------------------------------------------------------------
+
+class _IntEmitter:
+    """Emits int64 ONNX nodes for the bit-exact RMSNorm body. Every helper
+    returns the name of its output. Exactness: the reference evaluator runs
+    integer `Div` through float64 (inexact above 2^53), so right shifts use
+    `BitShift` on uint64 instead; `Mod`/`Mul`/`Pow` on int64 are exact. All
+    shifted / masked values are non-negative."""
+
+    def __init__(self):
+        self.nodes: List[onnx.NodeProto] = []
+        self._count = 0
+        self._consts: Dict[tuple, str] = {}
+
+    def op(self, op_type: str, *inputs: str, **attrs) -> str:
+        self._count += 1
+        out = f"v{self._count}"
+        self.nodes.append(helper.make_node(op_type, list(inputs), [out], **attrs))
+        return out
+
+    def const(self, value, dtype=TensorProto.INT64) -> str:
+        key = (value, dtype)
+        if key not in self._consts:
+            name = f"c{len(self._consts)}"
+            self.nodes.append(helper.make_node(
+                "Constant", [], [name], value=helper.make_tensor(f"{name}_t", dtype, [], [value])))
+            self._consts[key] = name
+        return self._consts[key]
+
+    def attr(self, name: str) -> str:
+        self.nodes.append(_ref_attr(f"a_{name}", name, "int"))
+        return f"a_{name}"
+
+    def _amount(self, k) -> str:
+        return self.const(k) if isinstance(k, int) else k
+
+    def pow2(self, k) -> str:
+        return self.const(1 << k) if isinstance(k, int) else self.op("Pow", self.const(2), k)
+
+    def shl(self, a: str, k) -> str:
+        return self.op("Mul", a, self.pow2(k))
+
+    def shr(self, a: str, k) -> str:
+        au = self.op("Cast", a, to=TensorProto.UINT64)
+        ku = self.op("Cast", self._amount(k), to=TensorProto.UINT64)
+        return self.op("Cast", self.op("BitShift", au, ku, direction="RIGHT"), to=TensorProto.INT64)
+
+    def low_bits(self, a: str, k) -> str:
+        return self.op("Mod", a, self.pow2(k))
+
+    def where(self, cond: str, a, b) -> str:
+        return self.op("Where", cond, self._amount(a), self._amount(b))
+
+    def clip(self, a: str, lo: int, hi: int) -> str:
+        return self.op("Min", self.op("Max", a, self.const(lo)), self.const(hi))
+
+    def add(self, *xs) -> str:
+        out = self._amount(xs[0])
+        for x in xs[1:]:
+            out = self.op("Add", out, self._amount(x))
+        return out
+
+    def sub(self, a, b) -> str:
+        return self.op("Sub", self._amount(a), self._amount(b))
+
+    def mul(self, a, b) -> str:
+        return self.op("Mul", self._amount(a), self._amount(b))
+
+    def cmp(self, op_type: str, a, b) -> str:
+        return self.op(op_type, self._amount(a), self._amount(b))
+
+
+def _build_rmsnorm_function() -> onnx.FunctionProto:
+    """Bit-exact FPGA RMSNorm (quantizers/rmsnorm.py::rmsnorm_fixed_point_integers,
+    itself a port of rmsnorm_tf_fast.py), op for op in int64: exact sum of
+    squares, reciprocal sqrt from a float64 first guess with exact integer
+    correction, exact per-element product, round half to even, symmetric
+    saturation. Inputs are the on-grid float values; codes are recovered with
+    `x * 2^x_frac` (exact)."""
+    e = _IntEmitter()
+    D = TensorProto.DOUBLE
+    i64 = TensorProto.INT64
+    x_frac, g_frac = e.attr("x_frac"), e.attr("gamma_frac")
+    out_frac, gp1 = e.attr("out_frac"), e.attr("gamma_plus_one")
+    eext, neps, cf = e.attr("eext"), e.attr("neps"), e.attr("cf")
+    c_sqn, max_mag = e.attr("c_sqn"), e.attr("max_magnitude")
+    two_d = e.const(2.0, D)
+
+    def to_int(v: str, frac: str) -> str:
+        scaled = e.op("Mul", e.op("Cast", v, to=D), e.op("Pow", two_d, e.op("Cast", frac, to=D)))
+        return e.op("Cast", e.op("Round", scaled), to=i64)
+
+    x = to_int("x", x_frac)
+    g = to_int("gamma", g_frac)
+
+    # ---- per row: reciprocal RMS (rsqrt_unit) ----
+    s = e.op("ReduceSum", e.mul(x, x), e.op("Constant", value=helper.make_tensor("ax", i64, [1], [-1])),
+             keepdims=1)
+    two_e = e.mul(eext, 2)
+    lo = e.shl(e.low_bits(s, 32), two_e)
+    hi = e.add(e.shl(e.shr(s, 32), two_e), e.shr(lo, 32))
+    lo = e.add(e.low_bits(lo, 32), e.low_bits(neps, 32))
+    hi = e.add(hi, e.shr(neps, 32), e.shr(lo, 32))
+    lo = e.low_bits(lo, 32)
+    zero = e.op("And", e.cmp("Equal", hi, 0), e.cmp("Equal", lo, 0))
+
+    def bit_length(v: str) -> str:
+        n = e.mul(v, 0)
+        for k in (32, 16, 8, 4, 2, 1):
+            t = e.shr(v, k)
+            m = e.cmp("Greater", t, 0)
+            n = e.add(n, e.where(m, k, 0))
+            v = e.where(m, t, v)
+        return e.add(n, e.op("Cast", e.cmp("Greater", v, 0), to=i64))
+
+    msb = e.where(e.cmp("Greater", hi, 0), e.add(bit_length(hi), 31), e.sub(bit_length(lo), 1))
+    j = e.where(zero, 0, e.shr(e.sub(63, msb), 1))
+    shift = e.mul(j, 2)
+    big = e.cmp("GreaterOrEqual", shift, 32)
+    small_shift = e.where(big, 0, shift)
+    big_shift = e.where(big, e.sub(shift, 32), 0)
+    hi_n = e.where(big, e.low_bits(e.shl(lo, big_shift), 32),
+                   e.low_bits(e.add(e.shl(hi, small_shift), e.shr(lo, e.sub(32, small_shift))), 32))
+    lo_n = e.where(big, 0, e.low_bits(e.shl(lo, small_shift), 32))
+
+    f = e.op("Add", e.op("Mul", e.op("Cast", hi_n, to=D), e.const(4294967296.0, D)), e.op("Cast", lo_n, to=D))
+    q = e.op("Min", e.op("Cast", e.op("Floor", e.op("Sqrt", f)), to=i64), e.const((1 << 32) - 1))
+    q = e.where(zero, 1 << 31, q)
+    # q^2 as limbs
+    qa, qb = e.shr(q, 16), e.low_bits(q, 16)
+    mid = e.mul(e.mul(qa, qb), 2)
+    sq_lo = e.add(e.mul(qb, qb), e.shl(e.low_bits(mid, 16), 16))
+    qh = e.add(e.mul(qa, qa), e.shr(mid, 16), e.shr(sq_lo, 32))
+    ql = e.low_bits(sq_lo, 32)
+    r = e.add(e.mul(e.sub(hi_n, qh), 4294967296), e.sub(lo_n, ql))
+    for _ in range(2):
+        neg = e.cmp("Less", r, 0)
+        r = e.where(neg, e.sub(e.add(r, e.mul(q, 2)), 1), r)
+        q = e.where(neg, e.sub(q, 1), q)
+        two_q1 = e.add(e.mul(q, 2), 1)
+        up = e.cmp("GreaterOrEqual", r, two_q1)
+        r = e.where(up, e.sub(r, two_q1), r)
+        q = e.where(up, e.add(q, 1), q)
+
+    c_d = e.op("Cast", c_sqn, to=D)
+    m = e.op("Cast", e.op("Floor", e.op("Div", e.op("Mul", c_d, e.const(4294967296.0, D)),
+                                        e.op("Cast", q, to=D))), to=i64)
+    u, v = e.shr(m, 32), e.low_bits(m, 32)
+    t = e.mul(v, e.shr(q, 16))
+    low = e.add(e.shl(e.low_bits(t, 16), 16), e.mul(v, e.low_bits(q, 16)))
+    high = e.add(e.mul(u, q), e.shr(t, 16), e.shr(low, 32))
+    r = e.sub(e.mul(e.sub(c_sqn, high), 4294967296), e.low_bits(low, 32))
+    for _ in range(2):
+        neg = e.cmp("Less", r, 0)
+        r = e.where(neg, e.add(r, q), r)
+        m = e.where(neg, e.sub(m, 1), m)
+        up = e.cmp("GreaterOrEqual", r, q)
+        r = e.where(up, e.sub(r, q), r)
+        m = e.where(up, e.add(m, 1), m)
+    rm = e.where(zero, 0, e.low_bits(m, 34))
+    rexp = e.where(zero, 0, e.sub(e.sub(e.add(j, eext), 32), cf))
+    sh = e.add(e.sub(rexp, g_frac), out_frac)
+
+    # ---- per element: exact product, round half to even, saturate ----
+    g_one = e.op("Cast", e.op("Mul", e.op("Pow", two_d, e.op("Cast", g_frac, to=D)),
+                              e.op("Cast", gp1, to=D)), to=i64)
+    g_eff = e.add(g, g_one)
+    prod = e.mul(e.op("Abs", x), e.op("Abs", g_eff))
+    pa, pb = e.mul(prod, e.shr(rm, 17)), e.mul(prod, e.low_bits(rm, 17))
+    high, low = e.add(pa, e.shr(pb, 17)), e.low_bits(pb, 17)
+    negative = e.op("Xor", e.cmp("Less", x, 0), e.cmp("Less", g_eff, 0))
+
+    k = e.op("Neg", sh)
+    s_left = e.clip(e.op("Neg", k), 0, 40)
+    p_capped = e.add(e.mul(e.op("Min", high, e.const(1 << 14)), 1 << 17), low)
+    limit = e.shr(max_mag, s_left)
+    sat_left = e.cmp("Greater", p_capped, limit)
+    mag_left = e.where(sat_left, max_mag, e.shl(e.op("Min", p_capped, limit), s_left))
+    a = e.clip(e.sub(k, 17), 0, 62)
+    q_a = e.shr(high, a)
+    rest = e.low_bits(high, a)
+    half_a = e.pow2(e.op("Max", e.sub(a, 1), e.const(0)))
+    a_zero = e.cmp("Equal", a, 0)
+    rest_eq = e.cmp("Equal", rest, half_a)
+    gt_a = e.where(a_zero, e.cmp("Greater", low, 1 << 16),
+                   e.op("Or", e.cmp("Greater", rest, half_a), e.op("And", rest_eq, e.cmp("Greater", low, 0))))
+    eq_a = e.where(a_zero, e.cmp("Equal", low, 1 << 16), e.op("And", rest_eq, e.cmp("Equal", low, 0)))
+    kb = e.clip(k, 1, 16)
+    q_b = e.add(e.shl(e.op("Min", high, e.const(1 << 31)), e.sub(17, kb)), e.shr(low, kb))
+    rest_b = e.low_bits(low, kb)
+    half_b = e.pow2(e.sub(kb, 1))
+    use_a = e.cmp("GreaterOrEqual", k, 17)
+    qr = e.where(use_a, q_a, q_b)
+    gt = e.where(use_a, gt_a, e.cmp("Greater", rest_b, half_b))
+    eq = e.where(use_a, eq_a, e.cmp("Equal", rest_b, half_b))
+    odd = e.cmp("Equal", e.low_bits(qr, 1), 1)
+    qr = e.add(qr, e.op("Cast", e.op("Or", gt, e.op("And", eq, odd)), to=i64))
+    left = e.cmp("LessOrEqual", k, 0)
+    mag = e.where(left, mag_left, e.op("Min", qr, max_mag))
+    y_int = e.where(negative, e.op("Neg", mag), mag)
+
+    out_scale = e.op("Pow", two_d, e.op("Neg", e.op("Cast", out_frac, to=D)))
+    y = e.op("Mul", e.op("Cast", y_int, to=D), out_scale)
+    e.nodes.append(helper.make_node("CastLike", [y, "x"], ["y"]))
+    return helper.make_function(
+        domain=DOMAIN, fname="RMSNorm", inputs=["x", "gamma"], outputs=["y"],
+        nodes=e.nodes, opset_imports=_opset(),
+        attributes=["x_frac", "gamma_frac", "out_frac", "gamma_plus_one", "eext", "neps",
+                    "cf", "c_sqn", "max_magnitude"],
+    )
+
+
 _BUILDERS = {
     "FixedPointQuant": lambda: _build_fixed_point_quant_function(),
+    "RMSNorm": _build_rmsnorm_function,
     "Relu6": _build_relu6_function,
     "SiLU": _build_silu_function,
     "GELU": _build_gelu_function,

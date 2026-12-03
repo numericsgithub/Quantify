@@ -26,6 +26,7 @@ from quantizers.activations import (
     QuantHardSwish,
     QuantHardSigmoid,
 )
+from quantizers.rmsnorm import QuantRMSNorm, RMSNormFixedPointFormat
 
 __all__ = [
     "CoefficientPerTensorWeightQuant",
@@ -52,4 +53,6 @@ __all__ = [
     "QuantSoftmax",
     "QuantHardSwish",
     "QuantHardSigmoid",
+    "QuantRMSNorm",
+    "RMSNormFixedPointFormat",
 ]

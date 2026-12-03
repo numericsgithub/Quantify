@@ -25,8 +25,10 @@ onnxruntime" every export must be *canonical*:
    (`nn.ReLU`, `nn.Softmax`, Brevitas' own `qnn.QuantReLU`, ...) is rejected,
    both from the module tree (names the module and the Quantify class to use)
    and in the exported graph (catches functional `F.relu` etc.). Exception:
-   an activation whose output IS a graph output may stay plain. LayerNorm and
-   activations without a Quantify equivalent only warn.
+   an activation whose output IS a graph output may stay plain. A plain
+   `nn.RMSNorm` is rejected the same way (use `quantizers.QuantRMSNorm`, whose
+   `Quantify::RMSNorm` node may also be the first layer after a graph input).
+   LayerNorm and activations without a Quantify equivalent only warn.
 
 `check_onnx_graph` returns `(violations, warnings)`; `export_onnx_with_io`
 raises `NonCanonicalONNXError` listing every violation at once (or warns,
@@ -137,9 +139,10 @@ def dense_constants_to_initializers(onnx_model: onnx.ModelProto) -> None:
 
 def _quantify_activation_types():
     from quantizers import activations as A
+    from quantizers.rmsnorm import QuantRMSNorm
     return (A.QuantReLU, A.QuantReLU6, A.QuantSigmoid, A.QuantTanh, A.QuantSiLU,
             A.QuantGELU, A.QuantLeakyReLU, A.QuantSoftmax, A.QuantHardSwish,
-            A.QuantHardSigmoid)
+            A.QuantHardSigmoid, QuantRMSNorm)
 
 
 def _plain_activation_map():
@@ -153,6 +156,7 @@ def _plain_activation_map():
         (nn.Hardswish, "QuantHardSwish"), (nn.Hardsigmoid, "QuantHardSigmoid"),
         (qnn.QuantReLU, "QuantReLU"), (qnn.QuantSigmoid, "QuantSigmoid"),
         (qnn.QuantTanh, "QuantTanh"),
+        (nn.RMSNorm, "QuantRMSNorm"),
     ]
 
 
@@ -254,7 +258,8 @@ def activation_module_findings(rejected, warn_only, record, model_output):
 # Graph checks (after export)
 # ---------------------------------------------------------------------------
 
-_COMPUTE_OPS = {("", "Conv"), ("", "ConvTranspose"), (QUANTIFY, "Dense"), ("", "Gemm"), ("", "MatMul")}
+_COMPUTE_OPS = {("", "Conv"), ("", "ConvTranspose"), (QUANTIFY, "Dense"), ("", "Gemm"), ("", "MatMul"),
+                (QUANTIFY, "RMSNorm")}
 _QUANT_OPS = {(QUANTIFY, "FixedPointQuant"), (QUANTIFY, "CoefficientQuant"),
               (QUANTIFY, "FloatingPointQuant")}
 _PLAIN_ACT_OPS = {"Relu", "Sigmoid", "Tanh", "LeakyRelu", "Softmax", "LogSoftmax", "HardSwish",
@@ -420,7 +425,7 @@ def _check_graph_inputs(G: _Graph, skip: frozenset = frozenset()) -> List[str]:
                 elif _key(n) not in _COMPUTE_OPS:
                     tail = _describe_tail(G, n)
                     v.append(f"[input] {' -> '.join(chain + tail)}: the graph input must feed "
-                             f"straight into the first compute layer (Conv / Dense / MatMul), only a "
+                             f"straight into the first compute layer (Conv / Dense / MatMul / RMSNorm), only a "
                              f"FixedPointQuant/FloatingPointQuant may sit in between. Feed the input already in the shape "
                              f"the first layer expects instead of reshaping it inside the model.")
     return v

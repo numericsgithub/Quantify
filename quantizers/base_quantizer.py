@@ -205,6 +205,11 @@ class BaseQuantizer(nn.Module, ABC):
         # again -- once -- for the new object even if the "real" milestone
         # happened earlier, before the checkpoint was saved).
         self._log_gate_opened: bool = False
+        # True iff the most recent forward() returned fully quantized values
+        # (not a passthrough and not an annealing blend). Read by layers that
+        # must know whether their input is really on the quantizer's grid
+        # before running exact integer arithmetic on it (QuantRMSNorm).
+        self.last_forward_fully_quantized: bool = False
         self._log_calibration_count: int = 0
         self._log_annealing_started: bool = False
         self._log_annealing_complete: bool = False
@@ -416,6 +421,7 @@ class BaseQuantizer(nn.Module, ABC):
         # quantization_globally_disabled's docstring in QuantizerManager.
         if self.quantizer_manager.quantization_globally_disabled:
             scale, zero_point, bit_width = self._passthrough_metadata(x)
+            self.last_forward_fully_quantized = False
             return x, scale, zero_point, bit_width
 
         # 0b. Export-time passthrough for a not-yet-calibrated quantizer --
@@ -424,6 +430,7 @@ class BaseQuantizer(nn.Module, ABC):
         # this quantizer's first calibration on dummy input data.
         if self.force_passthrough_for_export:
             scale, zero_point, bit_width = self._passthrough_metadata(x)
+            self.last_forward_fully_quantized = False
             return x, scale, zero_point, bit_width
 
         # 1. Inference gating
@@ -435,6 +442,7 @@ class BaseQuantizer(nn.Module, ABC):
 
         if not perform_quantization:
             scale, zero_point, bit_width = self._passthrough_metadata(x)
+            self.last_forward_fully_quantized = False
             return x, scale, zero_point, bit_width
 
         if not self._log_gate_opened and not self.suppress_lifecycle_logging:
@@ -543,6 +551,7 @@ class BaseQuantizer(nn.Module, ABC):
         if not is_exporting and self.quantizer_manager.diagnostics_dir is not None:
             self._maybe_run_diagnostics(x, quantized, params, _calibration_triggered, alpha_before)
 
+        self.last_forward_fully_quantized = alpha_before >= 1.0
         return result, scale, zero_point, bit_width
 
     def backward(ctx, grad_quantized, grad_scale, grad_zero_point, grad_bw):

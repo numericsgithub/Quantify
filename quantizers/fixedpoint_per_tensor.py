@@ -590,6 +590,12 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
         That is wrong for tensors that are legitimately constant, like the
         frozen all-equal weights and zero bias of `QuantAvgPool*d`
         (`quantizers/layers.py`). Default False.
+    force_signed : bool
+        Always calibrate to a signed (two's complement) grid, even when the
+        calibration data is all non-negative. By default the sign mode is
+        taken from the data. Used where the consumer has a fixed signed
+        datapath regardless of the data, like `QuantRMSNorm`
+        (`quantizers/rmsnorm.py`). Default False.
     """
 
     def __init__(
@@ -603,6 +609,7 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
         max_abs_value: Optional[float] = None,
         lsb_floor_link: Optional["LsbFloorLink"] = None,
         constant_ok: bool = False,
+        force_signed: bool = False,
     ):
         # clipped_ste is stored by BaseQuantizer (shared by all quantizers).
         super().__init__(bit_width=bit_width, clipped_ste=clipped_ste)
@@ -615,6 +622,7 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
         # owning activation module, which must not become a submodule here.
         self.lsb_floor_link = lsb_floor_link
         self.constant_ok = constant_ok
+        self.force_signed = force_signed
 
         # Register search results as buffers to ensure they are serialized in state_dict
         self.register_buffer('search_result_is_signed', torch.tensor(signed, dtype=torch.bool))
@@ -644,10 +652,7 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
 
     def _calibrate(self, x: torch.Tensor) -> Any:
         """Run calibration/search logic and return a params dict."""
-        if torch.all(x >= 0.0):
-            self.signed = False
-        else:
-            self.signed = True
+        self.signed = bool(self.force_signed) or not bool(torch.all(x >= 0.0))
         lsb, num_unique, search_records = find_optimal_lsb(
             x,
             self.bit_width,
