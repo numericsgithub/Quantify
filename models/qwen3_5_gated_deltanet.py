@@ -199,10 +199,13 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         g = self.decay_proj(self.softplus_quant(F.softplus(dt)))
         decay = self.decay_quant(torch.exp(g)).reshape(-1, nh, 1, 1)
 
-        # gated delta rule, one step, per head (S: [dk, dv]; k, q, v, delta: rows [1, d])
-        state = self.decayed_state_quant(self.ssm_state_quant(ssm_state) * decay)
+        # gated delta rule, one step, per head (S: [dk, dv]; k, q, v, delta: rows [1, d]).
+        # No broadcasting anywhere: a per-head scalar is a [1, 1] matrix times a row
+        # (MatMul with inner dimension 1); the decay scales S viewed as one row [1, dk*dv].
+        s_row = self.ssm_state_quant(ssm_state).reshape(-1, nh, 1, d * d)
+        state = self.decayed_state_quant(torch.matmul(decay, s_row)).reshape(-1, nh, d, d)
         kv_mem = self.kv_mem_quant(torch.matmul(k, state))                  # (S^T k)^T
-        delta = self.delta_quant((v - kv_mem) * beta)
+        delta = self.delta_quant(torch.matmul(beta, v - kv_mem))            # beta * (v - kv_mem)
         state = self.ssm_state_quant(state + torch.matmul(k.transpose(-1, -2), delta))  # k delta^T
         core = torch.matmul(q, state)  # (S^T q)^T; quantized by attn_norm's input quantizer
 

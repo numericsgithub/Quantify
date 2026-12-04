@@ -176,3 +176,10 @@ def test_decay_scale_is_a_diagonal_dense_layer():
     assert all(a.i == 2 for n in concats + splits for a in n.attribute if a.name == "axis")
     assert model.graph.output[1].name == "conv_state_out"
     assert producer["conv_state_out"].op_type == "Concat"
+    # no broadcasting: every element-wise op sees identical input shapes
+    shape = {vi.name: [dd.dim_value for dd in vi.type.tensor_type.shape.dim]
+             for vi in list(model.graph.input) + list(model.graph.value_info) + list(model.graph.output)}
+    for n in model.graph.node:
+        if n.op_type in ("Mul", "Add", "Sub"):
+            shapes = [shape[i] for i in n.input]
+            assert all(s == shapes[0] for s in shapes), (n.name, shapes)
