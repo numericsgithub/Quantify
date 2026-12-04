@@ -378,9 +378,12 @@ class RMSNormGammaQuantizer(FixedPointPerTensorQuantizer):
                 "search_records": search_records}
 
 
-def _fixed_point_quantizer(owner: nn.Module, attr: str) -> FixedPointPerTensorQuantizer:
-    """The FixedPointPerTensorQuantizer behind `owner.<attr>`, or TypeError."""
-    module = getattr(owner, attr, None)
+def _fixed_point_quantizer(owner: nn.Module, attr: str, module: Optional[nn.Module] = None
+                           ) -> FixedPointPerTensorQuantizer:
+    """The FixedPointPerTensorQuantizer behind `owner.<attr>` (or behind
+    `module` if given), or TypeError."""
+    if module is None:
+        module = getattr(owner, attr, None)
     found = None
     if module is not None:
         for m in module.modules():
@@ -420,6 +423,14 @@ class QuantRMSNorm(nn.Module):
     and the output uses `narrow_range` -- the hardware is signed two's
     complement throughout and saturates symmetrically.
 
+    No double quantization: if `x` already comes out of a fixed-point
+    quantizer (a QuantIdentity, an activation's output quantizer, ... -- also
+    through reshapes/slices), pass `input_quant=None, input_from=<that
+    module>`. The norm then has no input quantizer of its own and reads the
+    input format from the upstream one (which it forces signed). A quantizer
+    directly after another quantizer only adds a second rounding; the
+    canonical ONNX checks reject it (`[double-quant]`).
+
     Parameters
     ----------
     normalized_shape : size N of the last dimension.
@@ -427,7 +438,11 @@ class QuantRMSNorm(nn.Module):
     gamma_plus_one : hardware GAMMA_PLUS_ONE: scale by (1 + gamma), gamma
         initialised to 0 (Qwen3-Next / Gemma style).
     input_quant, output_quant : Brevitas activation injectors; must build a
-        FixedPointPerTensorQuantizer.
+        FixedPointPerTensorQuantizer. `input_quant=None` requires `input_from`.
+    input_from : the module whose fixed-point quantizer already produced `x`
+        upstream (e.g. a `qnn.QuantIdentity`, or an activation's
+        `output_quant`); used instead of an own input quantizer. Kept as a
+        plain reference (not a submodule) and looked up at every call.
     weight_quant : gamma quantizer: a BaseQuantizer subclass (built as
         `weight_quant(bit_width=weight_bit_width)`) or instance; must be a
         FixedPointPerTensorQuantizer. Default `RMSNormGammaQuantizer`.
@@ -447,6 +462,7 @@ class QuantRMSNorm(nn.Module):
         bit_width: int = 16,
         input_bit_width: Optional[int] = None,
         weight_bit_width: int = 16,
+        input_from: Optional[nn.Module] = None,
     ):
         super().__init__()
         if isinstance(normalized_shape, (tuple, list, torch.Size)):
@@ -459,10 +475,20 @@ class QuantRMSNorm(nn.Module):
         init = torch.zeros if self.gamma_plus_one else torch.ones
         self.weight = nn.Parameter(init(self.normalized_shape))
 
-        ibw = bit_width if input_bit_width is None else input_bit_width
-        self.input_quant = qnn.QuantIdentity(
-            act_quant=input_quant, bit_width=ibw, signed=True, force_signed=True,
-            return_quant_tensor=False)
+        # Plain attribute, not a submodule: the upstream quantizer belongs to
+        # (and is saved by) the module that applies it.
+        self.__dict__["input_from"] = input_from
+        if input_from is not None:
+            if input_quant is not None:
+                raise ValueError("QuantRMSNorm: pass input_quant=None together with input_from "
+                                 "(x is already quantized upstream -- no second input quantizer)")
+            self.input_quant = None
+            _fixed_point_quantizer(self, "input_from", input_from).force_signed = True
+        else:
+            ibw = bit_width if input_bit_width is None else input_bit_width
+            self.input_quant = (None if input_quant is None else qnn.QuantIdentity(
+                act_quant=input_quant, bit_width=ibw, signed=True, force_signed=True,
+                return_quant_tensor=False))
         self.output_quant = qnn.QuantIdentity(
             act_quant=output_quant, bit_width=bit_width, signed=True, force_signed=True,
             narrow_range=True, return_quant_tensor=False)
@@ -483,7 +509,9 @@ class QuantRMSNorm(nn.Module):
 
     def _quantizers(self) -> Tuple[FixedPointPerTensorQuantizer, ...]:
         """(input, gamma, output) quantizers, looked up at every call."""
-        return (_fixed_point_quantizer(self, "input_quant"),
+        q_in = (_fixed_point_quantizer(self, "input_from", self.input_from)
+                if self.input_from is not None else _fixed_point_quantizer(self, "input_quant"))
+        return (q_in,
                 _fixed_point_quantizer(self, "weight_quant"),
                 _fixed_point_quantizer(self, "output_quant"))
 
@@ -506,7 +534,7 @@ class QuantRMSNorm(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         q_in, q_gamma, q_out = self._quantizers()
-        xq = self.input_quant(x)
+        xq = x if self.input_from is not None else self.input_quant(x)
         gq = self.weight_quant(self.weight)[0]
 
         ready = (q_in.last_forward_fully_quantized

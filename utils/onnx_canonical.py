@@ -29,6 +29,12 @@ onnxruntime" every export must be *canonical*:
    `nn.RMSNorm` is rejected the same way (use `quantizers.QuantRMSNorm`, whose
    `Quantify::RMSNorm` node may also be the first layer after a graph input).
    LayerNorm and activations without a Quantify equivalent only warn.
+5. **No double quantization** -- a quantize node (FixedPointQuant /
+   FloatingPointQuant / CoefficientQuant) must not consume the output of
+   another one, directly or through shape-only ops (Reshape, Split, Slice,
+   Squeeze, Cast, ...): it would only re-round values that are already on a
+   grid. Reuse the upstream quantizer instead (e.g.
+   `QuantRMSNorm(input_quant=None, input_from=...)`).
 
 `check_onnx_graph` returns `(violations, warnings)`; `export_onnx_with_io`
 raises `NonCanonicalONNXError` listing every violation at once (or warns,
@@ -461,6 +467,34 @@ def _check_activations(G: _Graph) -> Tuple[List[str], List[str]]:
     return v, w
 
 
+# Ops that only move/reshape values: a quantizer behind one of these still
+# sees exactly the values the previous quantizer produced.
+_SHAPE_ONLY_OPS = {"Reshape", "Squeeze", "Unsqueeze", "Transpose", "Identity", "Cast", "Split",
+                   "Slice", "Gather", "Flatten", "Expand"}
+
+
+def _check_double_quant(G: _Graph) -> List[str]:
+    """A quantizer fed (directly or through shape-only ops) by another
+    quantizer: the values are already on a fixed grid, the second one only
+    re-rounds them. Always a modelling mistake -- reuse the upstream quantizer
+    (e.g. `QuantRMSNorm(input_quant=None, input_from=...)`, `input_quant=None`
+    on an activation) or drop the extra QuantIdentity."""
+    v = []
+    for n in G.g.node:
+        if _key(n) not in _QUANT_OPS or not n.input:
+            continue
+        chain, p = [], G.producer.get(n.input[0])
+        while p is not None and not p.domain and p.op_type in _SHAPE_ONLY_OPS:
+            chain.append(_label(p))
+            p = G.producer.get(p.input[0])
+        if p is not None and _key(p) in _QUANT_OPS:
+            v.append(f"[double-quant] {' -> '.join([_label(p)] + chain + [_label(n)])}: a quantizer directly "
+                     f"after another quantizer only re-rounds already quantized values. Reuse the upstream "
+                     f"quantizer (QuantRMSNorm(input_quant=None, input_from=...), input_quant=None on an "
+                     f"activation) or remove the extra QuantIdentity.")
+    return v
+
+
 def _graph_for_checks(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
     """A copy with the Quantify FunctionProtos embedded (so shape inference
     can see through custom nodes) and shapes inferred."""
@@ -482,6 +516,7 @@ def check_onnx_graph(onnx_model: onnx.ModelProto,
     violations += _check_dense(G, expected_dense_calls)
     violations += _check_padding(G)
     violations += _check_graph_inputs(G, frozenset(skip_inputs))
+    violations += _check_double_quant(G)
     act_v, act_w = _check_activations(G)
     violations += act_v
     return violations, act_w

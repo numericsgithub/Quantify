@@ -504,3 +504,67 @@ class TestActivations:
     def test_invalid_mode_rejected(self):
         with pytest.raises(ValueError, match="canonical_checks"):
             export_onnx_with_io(nn.Linear(2, 2), torch.randn(1, 2), "unused.onnx", canonical_checks="nope")
+
+
+# ---------------------------------------------------------------------------
+# [double-quant]: a quantizer must never consume another quantizer's output
+# ---------------------------------------------------------------------------
+
+def _act_q(bits=8):
+    from quantizers import FixedPointPerTensorActivationQuant
+    return qnn.QuantIdentity(act_quant=FixedPointPerTensorActivationQuant, bit_width=bits,
+                             return_quant_tensor=False)
+
+
+class _DoubleQuant(nn.Module):
+    def __init__(self, reshape: bool):
+        super().__init__()
+        self.reshape = reshape
+        self.fc = nn.Linear(8, 8)
+        self.q1, self.q2 = _act_q(), _act_q()
+
+    def forward(self, x):
+        h = self.q1(self.fc(x))
+        if self.reshape:
+            h = h.reshape(-1, 2, 4)
+        return self.q2(h)
+
+
+class _SeparateQuants(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc1, self.fc2 = nn.Linear(8, 8), nn.Linear(8, 8)
+        self.q1, self.q2 = _act_q(), _act_q()
+
+    def forward(self, x):
+        h = self.q1(self.fc1(x))
+        return self.q2(self.fc2(h) + h)  # compute between the two quantizers
+
+
+def _calibrated(m, x):
+    from quantizers.manager import QuantizerManager
+    m.train()
+    with torch.no_grad():
+        m(x)
+    return m.eval()
+
+
+@pytest.mark.parametrize("reshape", [False, True])
+def test_quantizer_after_quantizer_is_rejected(reshape):
+    from quantizers.manager import QuantizerManager
+    QuantizerManager().reset()
+    x = torch.randn(4, 8)
+    m = _calibrated(_DoubleQuant(reshape), x)
+    with tempfile.TemporaryDirectory() as d, pytest.raises(NonCanonicalONNXError, match=r"\[double-quant\]"):
+        export_onnx_with_io(m, x, os.path.join(d, "m.onnx"))
+
+
+def test_quantizers_separated_by_compute_are_fine():
+    from quantizers.manager import QuantizerManager
+    QuantizerManager().reset()
+    x = torch.randn(4, 8)
+    m = _calibrated(_SeparateQuants(), x)
+    with tempfile.TemporaryDirectory() as d:
+        model = export_onnx_with_io(m, x, os.path.join(d, "m.onnx"))
+    violations, _ = check_onnx_graph(model)
+    assert not [v for v in violations if "double-quant" in v]

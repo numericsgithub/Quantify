@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from models.qwen3_5_gated_deltanet import QuantGatedDeltaNetDecoderStep
 from quantizers.manager import QuantizerManager
 from tests.onnx_run import run_onnx
+from utils.onnx_canonical import check_onnx_graph
 from utils.onnx_export import export_onnx_with_io, load_memory_inputs
 
 H, NH, D, K, I = 32, 2, 8, 4, 48
@@ -120,6 +121,8 @@ def test_step_export_marks_state_as_memory_and_matches_torch():
             canonical_checks="warn")
         ops = [n.op_type for n in model.graph.node]
         assert ops.count("RMSNorm") == 5
+        violations, _ = check_onnx_graph(model)
+        assert not [v for v in violations if "double-quant" in v], violations
         assert load_memory_inputs(model) == {"conv_state": "conv_state_out", "ssm_state": "ssm_state_out"}
         out = run_onnx(path, {"x": x[:, 4].double().numpy(), "conv_state": conv.double().numpy(),
                               "ssm_state": ssm.double().numpy()})

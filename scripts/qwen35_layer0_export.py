@@ -1,0 +1,99 @@
+#!/usr/bin/env python
+"""Rebuild a tuned fixed-point Qwen3.5 layer and export it.
+
+Repeats the calibration of `scripts/qwen35_layer0_tune.py` (same text, same
+widths, same optional equalization -- deterministic), applies a formats file
+(`{quantizer: [bit_width, lsb]}`, e.g. one entry of its tuned_results.json),
+optionally scores it with `scripts/qwen35_layer0_bench.py`, and writes the
+one-step ONNX plus a Netron copy (weights in an external file).
+
+Usage:
+    python scripts/qwen35_layer0_export.py --model-dir DIR --formats tuned_results.json:35dB --out OUT [--smooth 0.5] [--bench]
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(__file__))
+
+from models.qwen3_5_gated_deltanet import calibrate_on_sequence, load_qwen3_5_layer, smooth_equalize  # noqa: E402
+from quantizers.manager import QuantizerManager  # noqa: E402
+from utils.onnx_export import export_onnx_with_io, save_for_netron  # noqa: E402
+from utils.ptq_tuning import fixed_point_quantizers, set_format  # noqa: E402
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--formats", required=True, help="formats.json or tuned_results.json:<target>")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--name", default=None)
+    ap.add_argument("--smooth", type=float, default=None)
+    ap.add_argument("--calib-text", default="docs/llm/qat_brevitas_guide.md")
+    ap.add_argument("--calib-tokens", type=int, default=128)
+    ap.add_argument("--bench", action="store_true")
+    args = ap.parse_args()
+    torch.set_num_threads(min(64, os.cpu_count() or 1))
+    os.makedirs(args.out, exist_ok=True)
+    weights = sorted(glob.glob(os.path.join(args.model_dir, "*.safetensors")))[0]
+
+    path, _, key = args.formats.partition(":")
+    formats = json.load(open(path))
+    if key:
+        formats = formats[key]["formats"]
+
+    from safetensors import safe_open
+    from tokenizers import Tokenizer
+    with safe_open(weights, "pt") as f:
+        embed = f.get_tensor("model.language_model.embed_tokens.weight").float()
+    tok = Tokenizer.from_file(os.path.join(args.model_dir, "tokenizer.json"))
+    ids = torch.tensor(tok.encode(open(args.calib_text).read()).ids[:args.calib_tokens])
+
+    QuantizerManager().reset()
+    layer = load_qwen3_5_layer(weights, 0, token_bits=24, weight_bits=16, state_bits=32)
+    if args.smooth is not None:
+        QuantizerManager().disable_quantization()
+        layer.eval()
+        smooth_equalize(layer, embed[ids][None], args.smooth)
+    calibrate_on_sequence(layer, embed[ids][None])
+    quants = fixed_point_quantizers(layer)
+    missing = set(formats) ^ set(quants)
+    assert not missing, f"formats do not match the layer's quantizers: {sorted(missing)}"
+    for n, (bw, lsb) in formats.items():
+        set_format(quants[n], bw, lsb)
+
+    name = args.name or "qwen35_layer0_tuned"
+    report = {"formats": formats}
+    if args.bench:
+        from qwen35_layer0_bench import Bench
+        bench = Bench(args.model_dir, ["docs/llm/importance_analysis.md", "docs/llm/ONNX_CUSTOM_NODE_EXPORT.md"], 512)
+        with torch.no_grad():
+            report["bench"] = bench.score(lambda x: layer.run_sequence(x))
+        print("bench:", report["bench"], flush=True)
+
+    conv, ssm = layer.initial_state(1)
+    x = embed[ids[:9]][None]
+    with torch.no_grad():
+        for t in range(8):
+            _, conv, ssm = layer(x[:, t], conv, ssm)
+    path = os.path.join(args.out, name + ".onnx")
+    export_onnx_with_io(
+        layer, (x[:, 8], conv, ssm), path,
+        input_names=["x", "conv_state", "ssm_state"],
+        output_names=["y", "conv_state_out", "ssm_state_out"],
+        memory_inputs={"conv_state": "conv_state_out", "ssm_state": "ssm_state_out"},
+        canonical_checks="warn")
+    report["onnx"] = path
+    report["netron"] = save_for_netron(path, os.path.join(args.out, "netron"))
+    json.dump(report, open(os.path.join(args.out, name + ".json"), "w"), indent=1)
+    print("exported", path, "and", report["netron"], flush=True)
+
+
+if __name__ == "__main__":
+    main()

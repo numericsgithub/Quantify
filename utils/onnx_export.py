@@ -15,6 +15,7 @@ from __future__ import annotations
 import ast
 import base64
 import json
+import os
 import warnings
 from typing import Optional
 
@@ -534,6 +535,38 @@ def load_memory_inputs(onnx_model_or_path: "str | onnx.ModelProto") -> dict:
         if p.key == MEMORY_INPUTS_KEY:
             return {n: v["source"] for n, v in json.loads(p.value).items()}
     return {}
+
+
+def save_for_netron(onnx_path: str, out_dir: str, size_threshold: int = 1024) -> str:
+    """Write an inspection copy of an exported model that Netron opens
+    quickly: every tensor larger than `size_threshold` bytes -- initializers
+    AND tensor attributes (FixedPointQuant's `quantized_ints` holds a full
+    integer copy of each weight) -- goes to ONE external `<name>.data` file
+    next to it, and the base64 reference I/O (`dummy_*` metadata) is dropped.
+    Returns the path of the new `.onnx` (keep the `.data` file beside it)."""
+    from onnx import numpy_helper
+    from onnx.external_data_helper import convert_model_to_external_data
+
+    model = onnx.load(onnx_path)
+    # onnx only externalizes tensors stored as raw_data; attributes are
+    # written as typed int64_data, so re-encode them first.
+    for node in model.graph.node:
+        for a in node.attribute:
+            if a.type == onnx.AttributeProto.TENSOR and not a.t.HasField("raw_data"):
+                a.t.CopyFrom(numpy_helper.from_array(numpy_helper.to_array(a.t), a.t.name or a.name))
+    for i, init in enumerate(model.graph.initializer):
+        if not init.HasField("raw_data"):
+            model.graph.initializer[i].CopyFrom(numpy_helper.from_array(numpy_helper.to_array(init), init.name))
+    keep = [p for p in model.metadata_props if not p.key.startswith("dummy")]
+    del model.metadata_props[:]
+    model.metadata_props.extend(keep)
+    os.makedirs(out_dir, exist_ok=True)
+    name = os.path.basename(onnx_path)
+    convert_model_to_external_data(model, all_tensors_to_one_file=True, location=name + ".data",
+                                   size_threshold=size_threshold, convert_attribute=True)
+    out = os.path.join(out_dir, name)
+    onnx.save_model(model, out)
+    return out
 
 
 def _embed_as_initializer(

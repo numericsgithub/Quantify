@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn as nn
+import brevitas.nn as qnn
 from onnx import TensorProto, helper
 from onnx.reference import ReferenceEvaluator
 
@@ -313,3 +314,65 @@ def test_export_single_rmsnorm_node_matches_torch(gamma_plus_one):
     with torch.no_grad():
         expected = norm(x[:1]).double().numpy()
     assert np.array_equal(out, expected)
+
+
+# ---------------------------------------------------------------------------
+# input_from: reuse the upstream quantizer instead of quantizing twice
+# ---------------------------------------------------------------------------
+
+class _UpstreamThenNorm(nn.Module):
+    def __init__(self, n=32):
+        super().__init__()
+        self.fc = nn.Linear(n, n)
+        self.q = qnn.QuantIdentity(act_quant=FixedPointPerTensorActivationQuant, bit_width=12,
+                                   return_quant_tensor=False)
+        self.norm = QuantRMSNorm(n, bit_width=12, input_quant=None, input_from=self.q)
+
+    def forward(self, x):
+        h = self.q(self.fc(x))
+        return self.norm(h) + h  # the quantized h also feeds a residual
+
+
+def test_input_from_reuses_upstream_quantizer_and_stays_bit_exact():
+    _fresh()
+    torch.manual_seed(0)
+    m = _UpstreamThenNorm()
+    x = torch.randn(6, 32)
+    m.train()
+    with torch.no_grad():
+        m(x)
+        m.eval()
+        y = m.norm(m.q(m.fc(x)))
+    assert m.norm.input_quant is None
+    assert m.norm._quantizers()[0] is next(q for q in m.q.modules() if isinstance(q, FixedPointPerTensorQuantizer))
+    assert m.norm._quantizers()[0].force_signed
+    hq = m.q(m.fc(x))
+    y_hw, _ = rmsnorm_fixed_point(hq, m.norm.weight_quant(m.norm.weight)[0], m.norm.fixed_point_format())
+    assert torch.equal(y, y_hw)
+    assert "input_from" not in dict(m.norm.named_children())
+
+
+def test_input_from_export_has_no_second_input_quantizer():
+    _fresh()
+    torch.manual_seed(0)
+    m = _UpstreamThenNorm()
+    x = torch.randn(6, 32)
+    m.train()
+    with torch.no_grad():
+        m(x)
+    m.eval()
+    with tempfile.TemporaryDirectory() as d:
+        model = export_onnx_with_io(m, x, os.path.join(d, "m.onnx"))  # canonical_checks="raise"
+    rms = next(n for n in model.graph.node if n.op_type == "RMSNorm")
+    producer = {o: n for n in model.graph.node for o in n.output}
+    assert producer[rms.input[0]].op_type == "FixedPointQuant"
+    assert "/q/" in producer[rms.input[0]].name
+
+
+def test_input_from_requires_input_quant_none():
+    _fresh()
+    q = qnn.QuantIdentity(act_quant=FixedPointPerTensorActivationQuant, bit_width=8)
+    with pytest.raises(ValueError, match="input_quant=None"):
+        QuantRMSNorm(8, input_from=q)
+    with pytest.raises(TypeError, match="input_from"):
+        QuantRMSNorm(8, input_quant=None, input_from=nn.Identity())

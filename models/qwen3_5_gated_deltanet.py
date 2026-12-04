@@ -86,7 +86,8 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         tb, wb, sb, wc = token_bits, weight_bits, state_bits, weight_clip_pct
 
         self.token_quant = _act(tb)
-        self.input_layernorm = QuantRMSNorm(hidden_size, eps, gamma_plus_one=True, bit_width=tb)
+        self.input_layernorm = QuantRMSNorm(hidden_size, eps, gamma_plus_one=True, bit_width=tb,
+                                            input_quant=None, input_from=self.token_quant)
 
         self.in_proj_qkv = _linear(hidden_size, self.conv_dim, wb, wc)
         self.qkv_quant = _act(tb)                     # also the conv-window state format
@@ -100,8 +101,11 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
                                   weight_bit_width=wb, weight_max_clip_pct=wc, return_quant_tensor=False)
         self.conv_act = QuantSiLU(bit_width=tb)
 
-        self.q_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb)
-        self.k_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb)
+        # q / k are slices of the conv activation's (already quantized) output
+        self.q_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb,
+                                   input_quant=None, input_from=self.conv_act.output_quant)
+        self.k_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb,
+                                   input_quant=None, input_from=self.conv_act.output_quant)
         with torch.no_grad():
             self.q_norm.weight.fill_(1.0 / head_dim)
             self.k_norm.weight.fill_(head_dim ** -0.5)
@@ -121,8 +125,8 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         self.decayed_state_quant = _act(sb)
         self.kv_mem_quant = _act(sb)
         self.delta_quant = _act(sb)
-        self.core_out_quant = _act(tb)
 
+        # quantizes the delta-rule output itself (its own input quantizer)
         self.attn_norm = QuantRMSNorm(head_dim, eps, bit_width=tb)
         self.z_act = QuantSiLU(bit_width=tb)
         self.gated_quant = _act(tb)
@@ -130,7 +134,8 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         self.attn_out_quant = _act(tb)
         self.residual1_quant = _act(tb)
 
-        self.post_attention_layernorm = QuantRMSNorm(hidden_size, eps, gamma_plus_one=True, bit_width=tb)
+        self.post_attention_layernorm = QuantRMSNorm(hidden_size, eps, gamma_plus_one=True, bit_width=tb,
+                                                     input_quant=None, input_from=self.residual1_quant)
         self.gate_proj = _linear(hidden_size, intermediate_size, wb, wc)
         self.up_proj = _linear(hidden_size, intermediate_size, wb, wc)
         self.mlp_act = QuantSiLU(bit_width=tb)
@@ -172,7 +177,7 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         kv_mem = self.kv_mem_quant((state * k.unsqueeze(-1)).sum(dim=-2))
         delta = self.delta_quant((v - kv_mem) * beta.unsqueeze(-1))
         state = self.ssm_state_quant(state + k.unsqueeze(-1) * delta.unsqueeze(-2))
-        core = self.core_out_quant((state * q.unsqueeze(-1)).sum(dim=-2))
+        core = (state * q.unsqueeze(-1)).sum(dim=-2)  # quantized by attn_norm's input quantizer
 
         z = self.z_act(self.in_proj_z(h)).reshape(-1, nh, d)
         o = self.gated_quant(self.attn_norm(core) * z).reshape(-1, self.value_dim)
@@ -198,6 +203,93 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
             ys.append(y)
         out = torch.stack(ys, dim=1)
         return (out, inputs) if collect else out
+
+
+@torch.no_grad()
+def calibrate_on_sequence(m: QuantGatedDeltaNetDecoderStep, x_seq: torch.Tensor) -> None:
+    """PTQ calibration of every quantizer: run the float layer over `x_seq`
+    [B, T, hidden], collect the inputs of EVERY step (token, conv window,
+    recurrent state) and feed them as one batch in training mode -- so the
+    state quantizers see the whole trajectory, not the all-zero first state.
+    Leaves quantization enabled and the layer in eval mode."""
+    from quantizers.manager import QuantizerManager
+    mgr = QuantizerManager()
+    mgr.disable_quantization()
+    m.eval()
+    _, steps = m.run_sequence(x_seq, collect=True)
+    batch = [torch.cat([s[i] for s in steps]) for i in range(3)]
+    mgr.enable_quantization()
+    m.train()
+    m(*batch)
+    m.eval()
+
+
+def _smooth_scale(act_max: torch.Tensor, w_max: torch.Tensor, alpha: float) -> torch.Tensor:
+    """SmoothQuant scale s = act^a / w^(1-a), normalised to geometric mean 1."""
+    s = act_max.clamp_min(1e-5).pow(alpha) / w_max.clamp_min(1e-5).pow(1 - alpha)
+    return s / s.log().mean().exp()
+
+
+@torch.no_grad()
+def smooth_equalize(m: QuantGatedDeltaNetDecoderStep, x_seq: torch.Tensor, alpha: float = 0.5) -> None:
+    """SmoothQuant / AWQ-style per-channel equalization, folded exactly into
+    existing parameters (no new operation in the graph or the hardware): an
+    activation channel is divided by s and the weights consuming it are
+    multiplied by s, trading the activation's outlier channels against the
+    weights' column ranges so both quantize better per tensor.
+
+      input_layernorm gamma        <-> in_proj_qkv/z/a/b columns
+      post_attention_layernorm     <-> gate_proj/up_proj columns
+      up_proj rows                 <-> down_proj columns (silu(gate)*up is linear in up)
+      attn_norm gamma (per d)      <-> out_proj columns (shared over heads)
+      in_proj_qkv rows             <-> conv1d channel weights (conv state scales too)
+
+    Run on the float model (quantization disabled) with a representative
+    sequence `x_seq` [B, T, hidden], before calibration. The float function is
+    unchanged."""
+    stats = {}
+
+    def amax(name):
+        def hook(mod, inp, out):
+            v = inp[0].detach().abs()
+            v = v.reshape(-1, v.shape[-1]).amax(0) if name != "conv1d" else v.amax(dim=(0, 2))
+            stats[name] = torch.maximum(stats[name], v) if name in stats else v
+        return hook
+
+    names = ["in_proj_qkv", "gate_proj", "down_proj", "out_proj", "conv1d"]
+    hooks = [getattr(m, n).register_forward_hook(amax(n)) for n in names]
+    m.run_sequence(x_seq)
+    for h in hooks:
+        h.remove()
+
+    def fold_norm(norm: QuantRMSNorm, s: torch.Tensor):
+        if norm.gamma_plus_one:
+            norm.weight.copy_((1 + norm.weight) / s - 1)
+        else:
+            norm.weight.div_(s)
+
+    # 1 + 2: RMSNorm gamma <-> following linears' columns
+    for norm, linears, key in ((m.input_layernorm, [m.in_proj_qkv, m.in_proj_z, m.in_proj_a, m.in_proj_b], "in_proj_qkv"),
+                               (m.post_attention_layernorm, [m.gate_proj, m.up_proj], "gate_proj")):
+        w_max = torch.stack([l.weight.abs().amax(0) for l in linears]).amax(0)
+        s = _smooth_scale(stats[key], w_max, alpha)
+        fold_norm(norm, s)
+        for l in linears:
+            l.weight.mul_(s)
+    # 3: up rows <-> down columns
+    s = _smooth_scale(stats["down_proj"], m.down_proj.weight.abs().amax(0), alpha)
+    m.up_proj.weight.div_(s[:, None])
+    m.down_proj.weight.mul_(s)
+    # 4: gated-norm gamma (per head dim, shared by all heads) <-> out_proj columns
+    d = m.head_dim
+    w_out = m.out_proj.weight.abs().amax(0).reshape(-1, d).amax(0)
+    s = _smooth_scale(stats["out_proj"].reshape(-1, d).amax(0), w_out, alpha)
+    m.attn_norm.weight.div_(s)
+    m.out_proj.weight.mul_(s.repeat(m.value_dim // d))
+    # 5: in_proj_qkv rows <-> depthwise conv channels
+    s = _smooth_scale(stats["conv1d"], m.conv1d.weight.abs().amax(dim=(1, 2)), alpha)
+    m.in_proj_qkv.weight.div_(s[:, None])
+    m.conv1d.weight.mul_(s[:, None, None])
 
 
 def qwen3_5_layer_weights(path: str, layer_idx: int = 0) -> Dict[str, torch.Tensor]:

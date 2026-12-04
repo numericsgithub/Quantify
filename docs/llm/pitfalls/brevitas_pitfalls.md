@@ -386,3 +386,15 @@ Note what did *not* need to change: the calibration **algorithm**. This is still
 **How to Prevent It:** `FixedPointPerTensorQuantizer(max_clip_pct=...)` overrides the role's ceiling (injector kwarg: `QuantLinear(..., weight_max_clip_pct=0.0)`). For LLM layers use `max_clip_pct=0`, 16-bit weights and 24-bit tokens: Qwen3.5-0.8B layer 0 at tokens 24 / weights 16 / state 32 bits reaches 61.5 dB on the layer's update over 256 recurrent tokens and leaves the full model's perplexity unchanged (23.528 -> 23.528); 24/12/32 gives 35 dB, 16/16/24 gives 23 dB (perplexity still within noise). Calibrate a recurrent layer on the inputs of ALL steps of a float run fed as one batch (`run_sequence(collect=True)`), not on the first token -- otherwise the state quantizers calibrate on an all-zero state.
 
 **Verification:** `tests/test_clip_ceiling_calibration.py::test_max_clip_pct_*`, `tests/test_qwen3_5_gated_deltanet.py`, `scripts/qwen35_layer0_fixed_point.py`.
+
+## 30. A Quantizer Directly After Another Quantizer (Double Quantization)
+
+**When this happens:** Composing Quantify layers that bring their own input quantizer (`QuantRMSNorm`, the `Quant*` activations with `input_quant`) behind something that already quantized the value: a `QuantIdentity`, an activation's output quantizer, a residual-add quantizer -- also through `Reshape`/`Split`/`Squeeze` (e.g. q/k slices of a quantized conv output).
+
+**The Problem:** The second quantizer only re-rounds values that are already on a fixed grid: in the best case it is a no-op, otherwise it adds a second rounding / a conflicting format for the same wire. It is never what the hardware does. The first Qwen3.5 layer-0 export had five such chains (`token_quant -> input_layernorm.input_quant`, `conv_act -> q_norm / k_norm input quant`, `core_out_quant -> attn_norm.input_quant`, `residual1_quant -> post_attention_layernorm.input_quant`), and nothing caught it.
+
+**How to Prevent It:**
+- `QuantRMSNorm(input_quant=None, input_from=<module that quantized x>)` reuses the upstream quantizer's format (and forces it signed) instead of adding its own; the activations take `input_quant=None`. If nothing else consumes the value, drop the standalone `QuantIdentity` and let the next layer's input quantizer do it.
+- The canonical ONNX checks reject it: `[double-quant]` (`utils/onnx_canonical.py::_check_double_quant`) flags any quantize node whose input comes from another quantize node, directly or through shape-only ops. With `canonical_checks="raise"` (default) the export fails.
+
+**Verification:** `tests/test_onnx_canonical_export.py::test_quantizer_after_quantizer_is_rejected`, `tests/test_quant_rmsnorm.py::test_input_from_*`, `tests/test_qwen3_5_gated_deltanet.py` (no `[double-quant]` in the exported step).
