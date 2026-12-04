@@ -163,3 +163,16 @@ def test_decay_scale_is_a_diagonal_dense_layer():
     in_proj_a = producer[dt_q.input[0]]
     assert in_proj_a.op_type == "Dense"
     assert producer[in_proj_a.input[2]].op_type == "FixedPointQuant"  # quantized bias
+    # conv delay line: one Split of the state into taps, two Concats (window, next state),
+    # all on the time axis; no Slice
+    ops = [n.op_type for n in model.graph.node]
+    assert "Slice" not in ops
+    axis = {n.op_type: [a.i for a in n.attribute if a.name == "axis"] for n in model.graph.node
+            if n.op_type in ("Split", "Concat")}
+    concats = [n for n in model.graph.node if n.op_type == "Concat"]
+    splits = [n for n in model.graph.node if n.op_type == "Split" and producer[n.input[0]].op_type == "FixedPointQuant"
+              and "conv_state" in producer[n.input[0]].input[0]]
+    assert len(concats) == 2 and len(splits) == 1
+    assert all(a.i == 2 for n in concats + splits for a in n.attribute if a.name == "axis")
+    assert model.graph.output[1].name == "conv_state_out"
+    assert producer["conv_state_out"].op_type == "Concat"

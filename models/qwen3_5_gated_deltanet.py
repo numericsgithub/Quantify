@@ -176,8 +176,14 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         h = self.input_layernorm(x)
 
         # causal depthwise conv over [previous K-1 projections, this one]
-        qkv_new = self.qkv_quant(self.in_proj_qkv(h))
-        window = torch.cat([self.qkv_quant(conv_state), qkv_new.unsqueeze(-1)], dim=-1)
+        # The delay line is built only from Split/Concat on the time axis:
+        # conv_state [B, C, K-1] -> K-1 taps [B, C, 1]; the conv window is
+        # [taps..., new] and the next state is [taps[1:]..., new].
+        # (axis 2 written explicitly, so every Split/Concat/Unsqueeze says axis=2)
+        qkv_new = self.qkv_quant(self.in_proj_qkv(h)).unsqueeze(2)
+        taps = torch.split(self.qkv_quant(conv_state), 1, dim=2)
+        window = torch.cat([*taps, qkv_new], dim=2)
+        conv_state_out = torch.cat([*taps[1:], qkv_new], dim=2)
         mixed = self.conv_act(self.conv1d(window)).squeeze(-1)
         q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
         # per-head row vectors [B, heads, 1, d]: the delta rule below is MatMuls
@@ -207,7 +213,7 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         h2 = self.post_attention_layernorm(x1)
         m = self.mlp_mul_quant(self.mlp_act(self.gate_proj(h2)) * self.up_quant(self.up_proj(h2)))
         y = self.residual2_quant(x1 + self.down_quant(self.down_proj(m)))
-        return y, window[..., 1:], state
+        return y, conv_state_out, state
 
     def run_sequence(self, x_seq: torch.Tensor, conv_state: Optional[torch.Tensor] = None,
                      ssm_state: Optional[torch.Tensor] = None, collect: bool = False):
