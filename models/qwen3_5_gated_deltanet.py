@@ -184,8 +184,8 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         taps = torch.split(self.qkv_quant(conv_state), 1, dim=2)
         window = torch.cat([*taps, qkv_new], dim=2)
         conv_state_out = torch.cat([*taps[1:], qkv_new], dim=2)
-        mixed = self.conv_act(self.conv1d(window)).squeeze(-1)
-        q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
+        mixed = self.conv_act(self.conv1d(window)).squeeze(2)
+        q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=1)
         # per-head row vectors [B, heads, 1, d]: the delta rule below is MatMuls
         q = self.q_norm(q.reshape(-1, nh, 1, d))
         k = self.k_norm(k.reshape(-1, nh, 1, d))
