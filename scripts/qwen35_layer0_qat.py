@@ -78,7 +78,12 @@ def main():
 
     params = [getattr(layer, n).weight for n in WEIGHTS]
     opt = torch.optim.Adam(params, lr=args.lr)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, args.steps)
+    # linear warmup over the first 10 % (a full-size first Adam step throws the
+    # freshly rounded weights far off), then cosine decay
+    import math
+    warm = max(1, args.steps // 10)
+    sched = torch.optim.lr_scheduler.LambdaLR(
+        opt, lambda s: (s + 1) / warm if s < warm else 0.5 * (1 + math.cos(math.pi * (s - warm) / max(1, args.steps - warm))))
     val_idx = torch.arange(0, n_seq, max(1, n_seq // 32))[:32]
 
     def val_loss():
