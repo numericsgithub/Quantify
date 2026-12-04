@@ -4,7 +4,7 @@ Literature survey (sub-agent, sources below) + our own measurements on Qwen3.5 G
 (`models/qwen3_5_gated_deltanet.py`). Caveat: several 2025–2026 papers were read as abstracts only
 (marked *abstract*); numbers from them are as stated there.
 
-## Summary: what works, what does not, and why (Qwen3.5-3.5M layer 0; 0.8B checks below)
+## Summary: what works, what does not, and why (Qwen3.5-3.5M and 0.8B layer 0)
 
 Everything listed under "works" maps to integer FPGA logic (see `fpga_mapping.md`).
 
@@ -13,13 +13,14 @@ Everything listed under "works" maps to integer FPGA logic (see `fpga_mapping.md
 | Block-32 power-of-two exponent + fixed-point elements (MXINT) | **works** | removes per-tensor crest-factor headroom; scale = shift, exponent = leading-one detect |
 | GPTQ on top of block weights | **works**, best no-training method | compensates rounding error column by column; MXINT6 + GPTQ = baseline quality at -19 % memory |
 | QAT (layer-wise distillation, from FLOAT weights) | **works** for 4-5 bit | MXINT5 2.0e-3, MXFP4 5.2e-3. From GPTQ weights it gets worse: GPTQ leaves weights centred in their rounding intervals |
-| MXINT8 state (one exponent per key row) | **works**, no loss | 53 -> 34 kbit; MXINT6 costs little, MXINT4 too much |
+| MXINT8 state (one exponent per key row) | **works** on 3.5M (no loss); costs on 0.8B | 3.5M: 53 -> 34 kbit lossless. 0.8B (128x128 heads): KL 2.05e-2 -> 2.8e-2, MXINT4 state broken |
+| Per-tensor weights at 6 bit and below | **broken on 0.8B** (KL 3.3), even with GPTQ | outlier weights set the range of the whole matrix; MXINT6 (6.25 b) beats per-tensor INT8 there |
 | MXINT8 activations | **works**, better than 9-13-bit per tensor | outliers only cost headroom inside their own block |
 | FP4 (E2M1) elements vs INT4 | FP4 better at 4 bit, INT better at >= 6 bit | matches the crest-factor crossover in Chen et al. |
 | 5-bit relative block exponent (`pow2:5`) | works, free | exponents of neighbouring blocks span few octaves |
 | LNS elements inside blocks | **does not work** | in-block crest factor is small; log spacing wastes codes at the top. Per-tensor LNS only helps on peaky tensors |
 | NVFP4-style E4M3 block scale | small gain over pow2, **not worth it on FPGA** | needs a real multiplier per block, and pow2 + GPTQ/QAT wins anyway |
-| Block-32 Walsh-Hadamard rotation | **does not help this model** | no outlier channels: block crest unchanged (2.37), and every rotated variant is worse (table below) |
+| Block-32 Walsh-Hadamard rotation | **does not help** (3.5M); tiny gain with GPTQ on 0.8B | no outlier channels in 3.5M (block crest unchanged at 2.37); on 0.8B GPTQ MXINT4 3.1e-2 -> 2.8e-2, less than switching to FP4 |
 | Recent-write window for the state | **does not pay off** at these sizes | buffer of W (k, delta) pairs costs more than the bits it saves; MXINT8 state is lossless anyway |
 | SmoothQuant-style per-channel folding | hurt | not isolated; block scales solve the same problem |
 | Block scale sized as max/value_max with ceil | **bug** (fixed) | block max on the top code sits on an octave boundary and flips (see below) |
@@ -126,6 +127,40 @@ which is ~16 for 128x128 heads at 4 bits saved. Not worth the control logic.
 (baseline 1.33e-3), top-1 0.980, ppl 13.245 (float 13.25), **2679 kbit (-20 %)**. Exported with
 `scripts/qwen35_layer0_formats.py --only 46 --export DIR` to `~/qwen35_small_layer0_block_scaled/`;
 ONNX == torch bit-exact on the embedded reference I/O.
+
+## Qwen3.5-0.8B layer 0 (bigger model check)
+
+Layer 0 of Qwen3.5-0.8B (hidden 1024, 16 DeltaNet heads of 128x128, MLP 3584, 22.6 M weights). No tuned
+formats: the per-tensor quantizers are plainly calibrated (`--weight-bits 8/6/4`, tokens 24 b, state
+32 b), and the block variants are swapped into the 8-bit one. Same benchmark (full float model, 2 x 1024
+tokens), raw data `qwen35_0.8b_layer0_formats.jsonl`.
+
+| variant | weight bits | memory Mbit | KL | top-1 |
+|---|---|---|---|---|
+| per-tensor INT8 weights | 8 | 181 | 2.05e-2 | 0.935 |
+| per-tensor INT6 / + GPTQ | 6 | 138 | 3.3 / 2.8 (broken) | 0.25 / 0.33 |
+| per-tensor INT4 / + GPTQ | 4 | 95 | 8.5 / 8.9 (broken) | 0.01 |
+| **W MXINT6** / **+ GPTQ** | 6.25 | 144 (-21 %) | **8.9e-3 / 7.7e-3** | 0.964 / 0.960 |
+| W MXINT4 / + GPTQ | 4.25 | 101 (-45 %) | 4.3e-2 / 3.1e-2 | 0.898 / 0.926 |
+| W MXFP4 / + GPTQ | 4.25 | 101 | **2.3e-2 / 2.0e-2** | 0.943 / 0.937 |
+| rotated W MXINT4 / + GPTQ | 4.25 | 101 | 4.4e-2 / 2.8e-2 | 0.902 / 0.930 |
+| S MXINT8 / S MXINT4 (on INT8 weights) | 8 | 175 / 174 | 2.8e-2 / 2.7e-1 | 0.921 / 0.780 |
+| A MXINT8 (on INT8 weights) | 8 | 181 | 2.2e-2 | 0.932 |
+| GPTQ W MXINT6 + S MXINT8 + A MXINT8 (exp 46) | 6.25 | 137 | 1.7e-2 | 0.950 |
+
+What the bigger model adds:
+- **Per-tensor weights are not viable at 0.8B.** INT6 per tensor is broken (ppl 253), and GPTQ cannot fix
+  it: outlier weights set the range of the whole matrix. Block scaling is required, not an optimisation.
+  MXINT6 at 6.25 b is better than per-tensor INT8 at 8 b, with 21 % less memory.
+- FP4 elements beat INT4 by ~2x in KL (as on 3.5M and in Chen et al.). MXFP4 without GPTQ is already about
+  as good as per-tensor INT8 at roughly half the memory.
+- The Hadamard rotation gives a small gain only together with GPTQ (MXINT4: 3.1e-2 -> 2.8e-2), not with
+  round-to-nearest. Still not worth it compared with switching to FP4 elements.
+- **The state matters more with 128x128 heads:** MXINT8 state costs (2.05e-2 -> 2.8e-2), MXINT4 state is
+  broken. This is the setting where a recent-write window (break-even W ~ 16 here) or per-head bit
+  allocation (GGA, LeapQuant) could pay off. Open point.
+- 22.6 M weights = 141-181 Mbit for one layer: on an xcvu3p (~25 Mbit BRAM + 90 Mbit URAM), even layer 0
+  of 0.8B needs off-chip weights or 4-bit formats. The weight format is the lever.
 
 ## Formats
 - **OCP MX** (Rouhani et al. 2023, arXiv 2310.10537): block 32, E8M0 scale; LLaMA-7B ppl (FP32 9.488):

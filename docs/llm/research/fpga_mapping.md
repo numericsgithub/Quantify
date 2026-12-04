@@ -106,3 +106,11 @@ that have activation outliers.
 `FixedPointQuant` (round + clip), `Quantify::Dense`, `Quantify::RMSNorm`
 (`rmsnorm_serial`) and the activation ops are exactly as before. The block
 quantizers only add §1–§3.
+
+## 7. Open points
+
+- `utils/onnx_split.py` cuts only at single-format `FixedPointQuant` tensors. A cut through a
+  block-scaled tensor (the DeltaNet state, MXINT8 activations) would need an (elements, exponents)
+  interface, so the block-scaled layer (exp 46) is exported whole, not in pieces.
+- The activation block decomposition bakes the batch size (1) into its Reshape constants, which is fine
+  for the one-token step cell.
