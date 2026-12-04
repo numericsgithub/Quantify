@@ -4,6 +4,26 @@ Literature survey (sub-agent, sources below) + our own measurements on Qwen3.5 G
 (`models/qwen3_5_gated_deltanet.py`). Caveat: several 2025–2026 papers were read as abstracts only
 (marked *abstract*); numbers from them are as stated there.
 
+## Summary: what works, what does not, and why (Qwen3.5-3.5M layer 0; 0.8B checks below)
+
+Everything listed under "works" maps to integer FPGA logic (see `fpga_mapping.md`).
+
+| idea | verdict | why |
+|---|---|---|
+| Block-32 power-of-two exponent + fixed-point elements (MXINT) | **works** | removes per-tensor crest-factor headroom; scale = shift, exponent = leading-one detect |
+| GPTQ on top of block weights | **works**, best no-training method | compensates rounding error column by column; MXINT6 + GPTQ = baseline quality at -19 % memory |
+| QAT (layer-wise distillation, from FLOAT weights) | **works** for 4-5 bit | MXINT5 2.0e-3, MXFP4 5.2e-3. From GPTQ weights it gets worse: GPTQ leaves weights centred in their rounding intervals |
+| MXINT8 state (one exponent per key row) | **works**, no loss | 53 -> 34 kbit; MXINT6 costs little, MXINT4 too much |
+| MXINT8 activations | **works**, better than 9-13-bit per tensor | outliers only cost headroom inside their own block |
+| FP4 (E2M1) elements vs INT4 | FP4 better at 4 bit, INT better at >= 6 bit | matches the crest-factor crossover in Chen et al. |
+| 5-bit relative block exponent (`pow2:5`) | works, free | exponents of neighbouring blocks span few octaves |
+| LNS elements inside blocks | **does not work** | in-block crest factor is small; log spacing wastes codes at the top. Per-tensor LNS only helps on peaky tensors |
+| NVFP4-style E4M3 block scale | small gain over pow2, **not worth it on FPGA** | needs a real multiplier per block, and pow2 + GPTQ/QAT wins anyway |
+| Block-32 Walsh-Hadamard rotation | **does not help this model** | no outlier channels: block crest unchanged (2.37), and every rotated variant is worse (table below) |
+| Recent-write window for the state | **does not pay off** at these sizes | buffer of W (k, delta) pairs costs more than the bits it saves; MXINT8 state is lossless anyway |
+| SmoothQuant-style per-channel folding | hurt | not isolated; block scales solve the same problem |
+| Block scale sized as max/value_max with ceil | **bug** (fixed) | block max on the top code sits on an octave boundary and flips (see below) |
+
 ## What we measured ourselves (Qwen3.5-3.5M layer 0, real activations)
 - Per-tensor fixed point pays for the crest factor (max/rms): activations 3–53 → 1.6–5.7 bits of headroom;
   weights: per-tensor pow2 is ~1–1.5 bits behind llama.cpp block formats (block-32 real scales).
@@ -70,6 +90,42 @@ case after GPTQ or re-quantization); the slightest increase doubled the block sc
 values -- one optimizer step of 2e-6 broke a GPTQ-initialised layer. Ceil-rounded scales are now sized against
 the rounding limit of the top code (`value_max + half a step`); round-to-nearest scales (E4M3) keep `value_max`
 (otherwise their block maxima clip).
+
+## Rotation, recent-write window, FPGA candidate (3.5M layer 0)
+
+Hadamard rotation (`hadamard_block=32`: frozen +-1 Dense in front of every projection, inverse folded
+into the weights, an FWHT adder tree in hardware):
+
+| variant | without rotation | with rotation |
+|---|---|---|
+| baseline (per-tensor tuned) | 1.33e-3 | 1.96e-3 |
+| W MXINT4 | 3.87e-2 | 4.38e-2 |
+| W MXFP4 | 2.80e-2 | 2.81e-2 |
+| GPTQ W MXINT4 | 1.05e-2 | 1.22e-2 |
+| A MXINT8 / MXINT6 / MXINT4 | 1.09e-3 / 5.65e-3 / 9.3e-2 | 1.88e-3 / 7.7e-3 / 1.31e-1 |
+
+Why: rotation only helps when a few channels carry outliers. Here the weights' block-32 crest factor is
+2.37 with and without rotation. The rotated activations are wider (sum of 32 values), and the per-tensor
+quantizers around the rotation add noise of their own.
+
+Recent-write window (state re-quantized every W tokens; the last W rank-1 updates kept at activation
+precision). State memory includes the buffer:
+
+| state | W | state kbit | KL |
+|---|---|---|---|
+| MXINT8 | - | 33.8 | 1.32e-3 |
+| MXINT4 | - / 8 / 16 / 32 | 17.4 / 37.9 / 58.4 / 99.3 | 4.27e-3 / 1.69e-3 / 1.48e-3 / 1.41e-3 |
+| MXINT3 | - / 16 | 13.3 / 54.3 | 1.59e-2 / 2.01e-3 |
+| MXINT6 | 16 | 66.6 | 1.32e-3 |
+
+The window does recover quality: MXINT3 with a window is better than MXINT4 without. But with 32x32 heads
+the buffer `W (d_k + d_v)` values is as large as the state. Break-even: `W < d_k d_v Delta_b / ((d_k + d_v) b_buf)`,
+which is ~16 for 128x128 heads at 4 bits saved. Not worth the control logic.
+
+**FPGA candidate** (experiment 46, no training): GPTQ W MXINT6 + S MXINT8 + A MXINT8. KL **1.09e-3**
+(baseline 1.33e-3), top-1 0.980, ppl 13.245 (float 13.25), **2679 kbit (-20 %)**. Exported with
+`scripts/qwen35_layer0_formats.py --only 46 --export DIR` to `~/qwen35_small_layer0_block_scaled/`;
+ONNX == torch bit-exact on the embedded reference I/O.
 
 ## Formats
 - **OCP MX** (Rouhani et al. 2023, arXiv 2310.10537): block 32, E8M0 scale; LLaMA-7B ppl (FP32 9.488):

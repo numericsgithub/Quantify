@@ -63,6 +63,30 @@ def _act(bits: int) -> qnn.QuantIdentity:
                              return_quant_tensor=False)
 
 
+def hadamard_matrix(n: int) -> torch.Tensor:
+    """Sylvester Hadamard matrix (+-1 entries, H = H^T, H H = n I), n a power of two."""
+    if n < 1 or n & (n - 1):
+        raise ValueError(f"Hadamard block size must be a power of two, got {n}")
+    H = torch.ones(1, 1)
+    while H.shape[0] < n:
+        H = torch.cat([torch.cat([H, H], 1), torch.cat([H, -H], 1)], 0)
+    return H
+
+
+def _rotation(n: int, block: int) -> qnn.QuantLinear:
+    """Frozen block-diagonal Walsh-Hadamard Dense (+-1 weights, exact in 2-bit
+    fixed point). On an FPGA: a fast Walsh-Hadamard transform per block,
+    log2(block) stages of add/sub, no multipliers."""
+    if n % block:
+        raise ValueError(f"dimension {n} is not a multiple of the Hadamard block {block}")
+    lin = qnn.QuantLinear(n, n, bias=False, weight_quant=FixedPointPerTensorWeightQuant, weight_bit_width=2,
+                          return_quant_tensor=False)
+    with torch.no_grad():
+        lin.weight.copy_(torch.block_diag(*[hadamard_matrix(block)] * (n // block)))
+    lin.weight.requires_grad_(False)
+    return lin
+
+
 def _linear(n_in: int, n_out: int, weight_bits: int, clip_pct: float,
             bias_bits: Optional[int] = None) -> qnn.QuantLinear:
     """Fixed-point Dense; with `bias_bits` it also has a fixed-point bias."""
@@ -85,13 +109,22 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
     token_bits : width of every per-token activation (hidden states, projections, gates)
     weight_bits : width of the projection / conv weights (per tensor)
     state_bits : width of the recurrent state and of the products inside the delta rule
+    hadamard_block : if > 0, an online block-wise Walsh-Hadamard rotation (blocks
+        of this size, a power of two) in front of every projection: a frozen
+        Dense with +-1 weights (`rot_*`, on an FPGA an adder tree: log2(block)
+        stages of add/sub, exact in integers, +log2(block) bits) followed by its
+        own quantizer; the inverse (H / block, H*H = block*I) is folded into the
+        projection weights by `fold_hadamard()`, so the float function is
+        unchanged. It spreads outliers over the block (lower crest factor) for
+        low-bit weights and activations (QuaRot / MR-GPTQ style, block-local).
     """
 
     def __init__(self, hidden_size: int = 1024, num_heads: int = 16, head_dim: int = 128,
                  conv_kernel: int = 4, intermediate_size: int = 3584, eps: float = 1e-6,
                  token_bits: int = 24, weight_bits: int = 16, state_bits: int = 32,
-                 weight_clip_pct: float = 0.0):
+                 weight_clip_pct: float = 0.0, hadamard_block: int = 0):
         super().__init__()
+        self.hadamard_block = int(hadamard_block)
         self.hidden_size, self.num_heads, self.head_dim = hidden_size, num_heads, head_dim
         self.conv_kernel = conv_kernel
         key_dim = value_dim = num_heads * head_dim
@@ -164,6 +197,31 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         self.down_quant = _act(tb)
         self.residual2_quant = _act(tb)
 
+        if self.hadamard_block:
+            hb = self.hadamard_block
+            for name, n in (("h", hidden_size), ("o", value_dim), ("h2", hidden_size), ("m", intermediate_size)):
+                setattr(self, f"rot_{name}", _rotation(n, hb))
+                setattr(self, f"rot_{name}_quant", _act(tb))
+
+    def _rotate(self, name: str, v: torch.Tensor) -> torch.Tensor:
+        if not self.hadamard_block:
+            return v
+        return getattr(self, f"rot_{name}_quant")(getattr(self, f"rot_{name}")(v))
+
+    @torch.no_grad()
+    def fold_hadamard(self) -> None:
+        """Fold the inverse rotation H / block into the projection weights
+        (call once after the float weights are set)."""
+        if not self.hadamard_block:
+            return
+        hb = self.hadamard_block
+        for rot, linears in (("h", [self.in_proj_qkv, self.in_proj_z, self.in_proj_b, self.in_proj_a]),
+                             ("o", [self.out_proj]), ("h2", [self.gate_proj, self.up_proj]),
+                             ("m", [self.down_proj])):
+            H = getattr(self, f"rot_{rot}").weight.to(torch.float64)
+            for lin in linears:
+                lin.weight.copy_((lin.weight.to(torch.float64) @ H / hb).to(lin.weight.dtype))
+
     def initial_state(self, batch: int = 1, device=None) -> Tuple[torch.Tensor, torch.Tensor]:
         conv = torch.zeros(batch, self.conv_dim, self.conv_kernel - 1, device=device)
         ssm = torch.zeros(batch, self.num_heads, self.head_dim, self.head_dim, device=device)
@@ -173,7 +231,7 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         """x [B, hidden], conv_state [B, conv_dim, K-1], ssm_state [B, heads, dk, dv]."""
         nh, d = self.num_heads, self.head_dim
         x = self.token_quant(x)
-        h = self.input_layernorm(x)
+        h = self._rotate("h", self.input_layernorm(x))
 
         # causal depthwise conv over [previous K-1 projections, this one]
         # The delay line is built only from Split/Concat on the time axis:
@@ -202,35 +260,57 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         # gated delta rule, one step, per head (S: [dk, dv]; k, q, v, delta: rows [1, d]).
         # No broadcasting anywhere: a per-head scalar is a [1, 1] matrix times a row
         # (MatMul with inner dimension 1); the decay scales S viewed as one row [1, dk*dv].
-        s_row = self.ssm_state_quant(ssm_state).reshape(-1, nh, 1, d * d)
-        state = self.decayed_state_quant(torch.matmul(decay, s_row)).reshape(-1, nh, d, d)
+        # With a recent-write window (run_sequence(state_window=W)), the stored
+        # state is only re-quantized every W steps; in between it is the stored
+        # low-bit state plus the buffered rank-1 updates (exact accumulation).
+        window = getattr(self, "_window_active", False)
+        s = ssm_state if window else self.ssm_state_quant(ssm_state)
+        s_row = s.reshape(-1, nh, 1, d * d)
+        decayed = torch.matmul(decay, s_row)
+        state = (decayed if window else self.decayed_state_quant(decayed)).reshape(-1, nh, d, d)
         kv_mem = self.kv_mem_quant(torch.matmul(k, state))                  # (S^T k)^T
         delta = self.delta_quant(torch.matmul(beta, v - kv_mem))            # beta * (v - kv_mem)
-        state = self.ssm_state_quant(state + torch.matmul(k.transpose(-1, -2), delta))  # k delta^T
+        state = state + torch.matmul(k.transpose(-1, -2), delta)            # k delta^T
+        if not window or getattr(self, "_requant_now", True):
+            state = self.ssm_state_quant(state)
         core = torch.matmul(q, state)  # (S^T q)^T; quantized by attn_norm's input quantizer
 
         z = self.z_act(self.in_proj_z(h)).reshape(-1, nh, 1, d)
         o = self.gated_quant(self.attn_norm(core) * z).reshape(-1, self.value_dim)
-        x1 = self.residual1_quant(x + self.attn_out_quant(self.out_proj(o)))
+        x1 = self.residual1_quant(x + self.attn_out_quant(self.out_proj(self._rotate("o", o))))
 
-        h2 = self.post_attention_layernorm(x1)
+        h2 = self._rotate("h2", self.post_attention_layernorm(x1))
         m = self.mlp_mul_quant(self.mlp_act(self.gate_proj(h2)) * self.up_quant(self.up_proj(h2)))
-        y = self.residual2_quant(x1 + self.down_quant(self.down_proj(m)))
+        y = self.residual2_quant(x1 + self.down_quant(self.down_proj(self._rotate("m", m))))
         return y, conv_state_out, state
 
     def run_sequence(self, x_seq: torch.Tensor, conv_state: Optional[torch.Tensor] = None,
-                     ssm_state: Optional[torch.Tensor] = None, collect: bool = False):
+                     ssm_state: Optional[torch.Tensor] = None, collect: bool = False,
+                     state_window: int = 0):
         """x_seq [B, T, hidden] -> y [B, T, hidden] (states start at 0). With
-        `collect`, also returns the per-step inputs (x, conv_state, ssm_state)."""
+        `collect`, also returns the per-step inputs (x, conv_state, ssm_state).
+
+        state_window = W > 0 simulates a recent-write window: the DeltaNet state
+        is stored at ssm_state_quant's (low) precision and re-quantized only
+        every W tokens; in between, the stored state plus the buffered rank-1
+        updates k_j delta_j^T (W of them, at k's / delta's precision) give the
+        exact state. In hardware: S^T k = decay-products * S_stored^T k +
+        sum_j c_j delta_j (k_j . k), i.e. W extra dot products / axpys per
+        token, and one full state update every W tokens."""
         b = x_seq.shape[0]
         if conv_state is None:
             conv_state, ssm_state = self.initial_state(b, x_seq.device)
         ys, inputs = [], []
-        for t in range(x_seq.shape[1]):
-            if collect:
-                inputs.append((x_seq[:, t].clone(), conv_state.clone(), ssm_state.clone()))
-            y, conv_state, ssm_state = self(x_seq[:, t], conv_state, ssm_state)
-            ys.append(y)
+        self._window_active = state_window > 0
+        try:
+            for t in range(x_seq.shape[1]):
+                if collect:
+                    inputs.append((x_seq[:, t].clone(), conv_state.clone(), ssm_state.clone()))
+                self._requant_now = state_window <= 0 or (t + 1) % state_window == 0
+                y, conv_state, ssm_state = self(x_seq[:, t], conv_state, ssm_state)
+                ys.append(y)
+        finally:
+            self._window_active, self._requant_now = False, True
         out = torch.stack(ys, dim=1)
         return (out, inputs) if collect else out
 
@@ -391,4 +471,5 @@ def load_qwen3_5_layer(path: str, layer_idx: int = 0, **kwargs) -> QuantGatedDel
         m.attn_norm.weight.copy_(w["linear_attn.norm.weight"])
         for name in ("gate_proj", "up_proj", "down_proj"):
             getattr(m, name).weight.copy_(w[f"mlp.{name}.weight"])
+    m.fold_hadamard()
     return m

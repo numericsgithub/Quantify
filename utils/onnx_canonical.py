@@ -50,6 +50,7 @@ from collections import defaultdict
 from typing import Dict, List, Optional, Sequence, Tuple
 
 import onnx
+import onnx.numpy_helper
 import torch
 import torch.nn as nn
 
@@ -320,7 +321,29 @@ class _Graph:
             return list(v.dims) if v is not None else []
         if through_quant and _key(p) in _QUANT_OPS:
             return self.const_dims(p.input[0], through_quant=False)
+        if through_quant and _key(p) == ("", "Reshape") and self._const_closure(name):
+            # block-scaled weight quantizer decomposition (Reshape to blocks ->
+            # ReduceMax -> scale quant -> value quant -> Mul -> Reshape back):
+            # a function of constants only, i.e. a quantized constant tensor
+            shape = p.input[1]
+            if shape in self.inits:
+                return [int(d) for d in onnx.numpy_helper.to_array(self.inits[shape])]
+            sp = self.producer.get(shape)
+            if sp is not None and sp.op_type == "Constant":
+                return [int(d) for d in onnx.numpy_helper.to_array(_attrs(sp)["value"])]
+            return self.shapes.get(name)
         return None
+
+    def _const_closure(self, name: str, _seen=None) -> bool:
+        """True if `name` depends on constants (initializers/Constant nodes) only."""
+        _seen = set() if _seen is None else _seen
+        if name in _seen or name in self.inits:
+            return True
+        _seen.add(name)
+        p = self.producer.get(name)
+        if p is None:
+            return False
+        return all(self._const_closure(i, _seen) for i in p.input if i)
 
 
 def _check_dense(G: _Graph, expected_calls: Optional[int]) -> List[str]:

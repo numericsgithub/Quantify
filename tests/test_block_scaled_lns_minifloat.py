@@ -182,3 +182,33 @@ def test_block_scale_is_stable_at_the_top_code(value):
     top = bumped.abs().argmax(dim=-1)
     bumped[torch.arange(4), top] *= 1 + 1e-9                    # nudge each row's max upwards
     assert torch.equal(q(bumped)[0], y)                         # same grid, same values
+
+
+def test_block_scaled_weight_dense_is_canonical():
+    """A Dense whose weight goes through the block-scaled decomposition
+    (Reshape/ReduceMax/scale quant/value quant/Mul/Reshape on constants only)
+    still counts as a constant [out, in] weight for the canonical checks."""
+    from quantizers import FixedPointPerTensorActivationQuant
+    from quantizers.block_scaled import BlockScaledWeightQuant
+
+    class MXInt4W(BlockScaledWeightQuant):
+        value_quant = "fixed:4"
+        block_size = 32
+
+    QuantizerManager().reset()
+    torch.manual_seed(0)
+    m = nn.Sequential(qnn.QuantIdentity(act_quant=FixedPointPerTensorActivationQuant, return_quant_tensor=False),
+                      qnn.QuantLinear(64, 8, bias=True, weight_quant=MXInt4W, return_quant_tensor=False))
+    x = torch.randn(16, 64)
+    m.train()
+    with torch.no_grad():
+        m(x)
+    m.eval()
+    with tempfile.TemporaryDirectory() as d:
+        model = export_onnx_with_io(m, x[:1], os.path.join(d, "m.onnx"))  # canonical_checks="raise"
+        assert sum(n.op_type == "Dense" for n in model.graph.node) == 1
+        out = run_onnx(model, {model.graph.input[0].name: x[:1].numpy()})[0]
+    m.double()
+    with torch.no_grad():
+        ref = m(x[:1].double()).numpy()
+    assert np.array_equal(out, ref)

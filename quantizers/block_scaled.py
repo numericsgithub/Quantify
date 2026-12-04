@@ -176,7 +176,7 @@ class BlockScaledQuantizer(BaseQuantizer):
 
     def _target_scale(self, xb: torch.Tensor) -> torch.Tensor:
         amax = xb.abs().amax(dim=-1, keepdim=True)
-        return amax * self.scale_headroom / self._sizing_max()
+        return amax * (self.scale_headroom / self._sizing_max())  # one constant factor
 
     def _sizing_max(self) -> float:
         """What the block max is mapped to. With a scale that rounds UP (power
