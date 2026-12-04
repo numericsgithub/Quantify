@@ -123,7 +123,7 @@ def test_block_scaled_matches_manual_mxint8():
     q.train()
     y = q(x)[0]
     xb = x.reshape(8, -1, 32)
-    s = 2.0 ** torch.ceil(torch.log2(xb.abs().amax(-1, keepdim=True) / (127 / 128)))
+    s = 2.0 ** torch.ceil(torch.log2(xb.abs().amax(-1, keepdim=True) / (127.5 / 128)))
     manual = (torch.clamp(torch.round(xb / s * 128), -127, 127) / 128 * s).reshape(8, -1)
     assert torch.allclose(y, manual, atol=0, rtol=0)
     assert q.bits_per_element() == 8 + 8 / 32
@@ -164,3 +164,21 @@ def test_block_scaled_injector_in_brevitas_layer():
     q = next(m for m in layer.modules() if isinstance(m, BlockScaledQuantizer))
     assert q.block_size == 16 and q.bits_per_element() == 6 + 8 / 16
     assert float((y - x).norm() / x.norm()) < 0.2
+
+
+@pytest.mark.parametrize("value", ["fixed:4", "minifloat:2:1", "lns:6:2"])
+def test_block_scale_is_stable_at_the_top_code(value):
+    """A block whose max sits exactly on the top code (what GPTQ / re-quantization
+    produce) must not jump a whole octave when that value grows by a hair --
+    the scale is sized against the rounding limit of the top code."""
+    QuantizerManager().reset()
+    q = make_block_scaled(value, "pow2:8", 32)
+    x = torch.randn(4, 64, dtype=torch.float64)
+    q.train()
+    y = q(x)[0]
+    q.eval()
+    assert torch.equal(q(y)[0], y)                              # idempotent
+    bumped = y.clone()
+    top = bumped.abs().argmax(dim=-1)
+    bumped[torch.arange(4), top] *= 1 + 1e-9                    # nudge each row's max upwards
+    assert torch.equal(q(bumped)[0], y)                         # same grid, same values

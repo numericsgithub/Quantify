@@ -99,6 +99,28 @@ def component_max(q: BaseQuantizer) -> float:
     raise TypeError(f"cannot determine the range of {type(q).__name__}")
 
 
+def component_round_max(q: BaseQuantizer) -> float:
+    """Largest magnitude that still ROUNDS to the top code (value_max plus half
+    a step at the top). Block scales are sized against this, not against
+    value_max: a block whose max sits exactly on the top code -- which GPTQ and
+    re-quantization produce all the time -- must keep its scale instead of
+    jumping a whole power of two at the slightest increase."""
+    vmax = component_max(q)
+    if isinstance(q, FixedPointPerTensorQuantizer):
+        return vmax + 0.5 * 2.0 ** int(q._lsb_value)
+    if isinstance(q, MiniFloatPerTensorQuantizer):
+        from quantizers.minifloat_per_tensor import minifloat_info
+        info = minifloat_info(q.exponent_bits, q.mantissa_bits, q.bias)
+        return vmax + 0.5 * 2.0 ** (info["emax"] - q.mantissa_bits + q.shift)
+    if isinstance(q, LNSPerTensorQuantizer):
+        ratio = 2.0 ** (1.0 / 2 ** q.fraction_bits)
+        if q.rounding == "log":
+            return vmax * ratio ** 0.5
+        if q.rounding == "linear":
+            return vmax * (1.0 + ratio) / 2.0
+    return vmax
+
+
 def component_bits(q: BaseQuantizer) -> int:
     return int(q.bit_width)
 
@@ -154,7 +176,7 @@ class BlockScaledQuantizer(BaseQuantizer):
 
     def _target_scale(self, xb: torch.Tensor) -> torch.Tensor:
         amax = xb.abs().amax(dim=-1, keepdim=True)
-        return amax * self.scale_headroom / component_max(self.value_quant)
+        return amax * self.scale_headroom / component_round_max(self.value_quant)
 
     # --- BaseQuantizer interface ---------------------------------------------
     def _calibrate(self, x: torch.Tensor) -> Any:
