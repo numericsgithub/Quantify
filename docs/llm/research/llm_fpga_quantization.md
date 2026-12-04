@@ -13,49 +13,63 @@ Literature survey (sub-agent, sources below) + our own measurements on Qwen3.5 G
 - Block-32 with LNS elements: ~1 bit WORSE than fixed-point elements (in-block crest factor is small).
 
 ## Results: formats on Qwen3.5-3.5M layer 0 (branch `block-scaled-quantizers`)
-`scripts/qwen35_layer0_formats.py`, raw data `qwen35_3.5m_layer0_formats.jsonl`. Starting point: the tuned
-per-tensor fixed-point layer (`formats_30dB_v3`); only the named group is swapped; scored in the full float
-model on 2 × 1024 held-out tokens (KL of the next-token distribution vs float). Memory = stored weights +
-DeltaNet state + conv window incl. block-scale overhead (activation buffers not counted). Blocks of 32 along
-the last axis, power-of-two (E8M0-like) scales unless noted.
+`scripts/qwen35_layer0_formats.py` / `scripts/qwen35_layer0_qat.py`, raw data `qwen35_3.5m_layer0_formats.jsonl`,
+`qwen35_3.5m_layer0_qat.jsonl`. Starting point: the tuned per-tensor fixed-point layer (`formats_30dB_v3`);
+only the named group is swapped; scored in the full float model on 2 x 1024 held-out tokens (KL of the
+next-token distribution vs float, float ppl 13.25). Memory = stored weights + DeltaNet state + conv window
+incl. block-scale overhead (activation buffers not counted). Blocks of 32 along the last axis, power-of-two
+(E8M0-like, ceil) scales unless noted. All numbers with the final block-scale sizing rule (see below).
 
 | variant | weight bits | memory kbit | KL | top-1 |
 |---|---|---|---|---|
 | tuned per-tensor fixed point (baseline) | 7.76 | 3332 | 1.33e-3 | 0.976 |
-| + GPTQ | 7.76 | 3332 | **8.6e-4** | 0.977 |
-| W MXINT8 | 8.26 | 3540 | 8.6e-4 | 0.982 |
-| W MXINT6 | 6.26 | 2701 | 2.7e-3 | 0.971 |
-| **W MXINT6 + GPTQ** | 6.26 | **2701** | **1.33e-3** | 0.978 |
-| W MXFP6 (E2M3) | 6.26 | 2701 | 3.0e-3 | 0.966 |
-| W block-LNS 6b (F=2) | 6.26 | 2701 | 6.2e-3 | 0.946 |
-| W MXINT5 | 5.27 | 2282 | 9.4e-3 | 0.929 |
-| **W MXINT5 + GPTQ** (pow2:5 relative exponent: 5.17 b, 2242 kbit) | 5.27 | 2282 | **2.7e-3** | 0.966 |
-| W block-LNS 5b (F=1) | 5.27 | 2282 | 2.4e-2 | 0.884 |
+| baseline + GPTQ | 7.76 | 3332 | **8.6e-4** | 0.977 |
+| W MXINT8 | 8.26 | 3540 | 9.1e-4 | 0.982 |
+| W MXINT6 | 6.26 | 2701 | 2.5e-3 | 0.971 |
+| **W MXINT6 + GPTQ** | 6.26 | **2701 (-19 %)** | **1.28e-3** (= baseline) | 0.977 |
+| W MXFP6 (E2M3) | 6.26 | 2701 | 3.0e-3 | 0.962 |
+| W block-LNS 6b (F=2) | 6.26 | 2701 | 6.2e-3 | 0.945 |
+| W MXINT5 | 5.27 | 2282 | 8.5e-3 | 0.928 |
+| W MXINT5 + GPTQ (5-bit relative exponent pow2:5: 5.17 b, 2242 kbit, same KL) | 5.27 | 2282 | 2.7e-3 | 0.960 |
+| **W MXINT5 + QAT** (600-900 steps, from float weights) | 5.27 | 2282 | **2.0e-3** | 0.967-0.973 |
+| W block-LNS 5b (F=1) | 5.27 | 2282 | 2.5e-2 | 0.883 |
 | W NVFP4-like (E2M1, E4M3 scale, block 16) | 4.46 | 1941 | 2.1e-2 | 0.905 |
-| W MXFP4 (E2M1) | 4.27 | 1862 | 3.1e-2 | 0.882 |
-| W MXFP4 + GPTQ | 4.27 | 1862 | 9.6e-3 | 0.938 |
-| W MXINT4 / + headroom 0.875 / + GPTQ | 4.27 | 1862 | 4.7e-2 / 3.4e-2 / 1.3e-2 | 0.859 / 0.873 / 0.926 |
-| S MXINT8 (one scale per key row) | — | state 53.2 → **33.8** | 1.32e-3 | 0.975 |
-| S MXINT6 | — | state → 25.6 | 1.45e-3 | 0.972 |
-| S MXINT4 | — | state → 17.4 | 4.6e-3 | 0.955 |
-| A MXINT8 (activations not feeding a RMSNorm) | — | — | **1.08e-3** (better than 9–13-bit per tensor) | 0.979 |
-| A MXINT6 | — | — | 5.1e-3 | 0.946 |
-| **GPTQ W MXINT5 + S MXINT6 + A MXINT8** | 5.27 | **2252 (−32 %)** | 2.9e-3 | 0.963 |
-| GPTQ W MXINT4 + S MXINT6 + A MXINT8 | 4.27 | 1833 (−45 %) | 1.6e-2 | 0.930 |
+| W MXFP4 (E2M1) | 4.27 | 1862 | 2.8e-2 | 0.891 |
+| W MXFP4 + GPTQ | 4.27 | 1862 | 7.2e-3 | 0.936 |
+| **W MXFP4 + QAT** (600 steps, from float weights) | 4.27 | **1862 (-44 %)** | **5.2e-3** | 0.950 |
+| W MXINT4 / + headroom 0.875 / + GPTQ / + GPTQ + headroom | 4.27 | 1862 | 3.9e-2 / 3.1e-2 / 1.05e-2 / 8.6e-3 | 0.865 / 0.874 / 0.928 / 0.938 |
+| W MXINT4 + QAT (600 / 900 steps) | 4.27 | 1862 | 6.9e-3 / 6.8e-3 | 0.941 / 0.948 |
+| S MXINT8 (one scale per key row) | - | state 53.2 -> **33.8** | 1.32e-3 (no loss) | 0.974 |
+| S MXINT6 | - | state -> 25.6 | 1.46e-3 | 0.971 |
+| S MXINT4 | - | state -> 17.4 | 4.3e-3 | 0.958 |
+| A MXINT8 (activations not feeding a RMSNorm) | - | - | **1.09e-3** (better than 9-13-bit per tensor) | 0.977 |
+| A MXINT6 | - | - | 5.7e-3 | 0.941 |
+| **GPTQ W MXINT5 + S MXINT6 + A MXINT8** | 5.27 | **2252 (-32 %)** | 3.0e-3 | 0.962 |
+| GPTQ W MXINT4 + S MXINT6 + A MXINT8 | 4.27 | 1833 (-45 %) | 1.05e-2 | 0.928 |
 
 Reference (weights only, float activations, same model): llama.cpp Q8_0 8.5 b KL 5.3e-5, Q5_1 6.0 b 2.8e-3,
-Q5_0 5.5 b 3.6e-3, Q4_0 4.5 b 1.4e-2.
+Q5_0 5.5 b 3.6e-3, Q4_1 5.0 b 1.2e-2, Q4_0 4.5 b 1.4e-2.
 
 Findings:
-- Weights dominate memory (~95 % here). Block scaling alone buys ~0.5–1 bit; **GPTQ is the bigger lever**
-  (3–4× lower KL at 4–5 bits): GPTQ-MXINT6 matches the baseline's quality with 19 % less memory,
-  GPTQ-MXINT5 matches llama.cpp Q5_1 (6 b, float activations) at 5.2 b fully in fixed point.
-- Element type: INT ≥ FP at 6 bit, FP4 > INT4 at 4 bit (as in Chen et al.), LNS elements clearly worse inside blocks.
-- A 5-bit block exponent relative to the per-tensor one (`pow2:5`) costs nothing vs 8 bits.
+- Weights dominate memory (~95 % here). Block scaling alone buys ~0.5-1 bit; the error-compensation /
+  training methods buy much more: GPTQ-MXINT6 = baseline quality at -19 % memory; GPTQ/QAT-MXINT5 beats
+  llama.cpp Q5_1 (6 b, float activations) fully in fixed point; **QAT-MXFP4 at 4.27 b (KL 5.2e-3) beats
+  llama.cpp Q4_0/Q4_1 and approaches Q5_0**.
+- QAT works from the FLOAT weights (lr 1e-3 Adam, distillation of the layer update on recurrent 64-token
+  segments); starting it from GPTQ weights makes things worse (GPTQ leaves every weight in the middle of its
+  rounding interval -- small steps change nothing, large ones throw the compensation away). 600 steps are
+  enough here (900 steps with warmup: same result). GPTQ is the better choice when no training budget exists.
+- Element type: INT >= FP at 6 bit, FP4 > INT4 at 4 bit (as in Chen et al.), LNS elements clearly worse
+  inside blocks. A 5-bit block exponent relative to the per-tensor one (`pow2:5`) costs nothing vs 8 bits.
 - State: per-row block scales cut the state from 13 to 8 bit without loss, 6 bit costs little.
-- Activations: MXINT8 beats the tuned 9–13-bit per-tensor activations.
-- 4-bit weights stay too lossy for this 3.5M model even with GPTQ (KL ~1e-2); larger models are known to be
-  more robust; QAT or rotations would be the next step.
+- Activations: MXINT8 beats the tuned 9-13-bit per-tensor activations; 6 bit is too coarse.
+
+Pitfall found on the way (fixed, regression-tested): a power-of-two ceil scale sized as
+`max / value_max` sits exactly on an octave boundary whenever a block max lies on the top code (always the
+case after GPTQ or re-quantization); the slightest increase doubled the block scale and re-rounded all 32
+values -- one optimizer step of 2e-6 broke a GPTQ-initialised layer. Ceil-rounded scales are now sized against
+the rounding limit of the top code (`value_max + half a step`); round-to-nearest scales (E4M3) keep `value_max`
+(otherwise their block maxima clip).
 
 ## Formats
 - **OCP MX** (Rouhani et al. 2023, arXiv 2310.10537): block 32, E8M0 scale; LLaMA-7B ppl (FP32 9.488):
