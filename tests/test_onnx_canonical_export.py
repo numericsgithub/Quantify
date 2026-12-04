@@ -568,3 +568,34 @@ def test_quantizers_separated_by_compute_are_fine():
         model = export_onnx_with_io(m, x, os.path.join(d, "m.onnx"))
     violations, _ = check_onnx_graph(model)
     assert not [v for v in violations if "double-quant" in v]
+
+
+def test_export_stores_a_shape_for_every_tensor():
+    """Every tensor of an exported graph has a value_info with a full shape
+    (Netron shows shapes on all edges; consumers need no shape inference)."""
+    from quantizers.manager import QuantizerManager
+    from quantizers import QuantRMSNorm
+    QuantizerManager().reset()
+
+    class M(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.fc = nn.Linear(8, 8)
+            self.q = _act_q()
+            self.norm = QuantRMSNorm(8, bit_width=8, input_quant=None, input_from=self.q)
+
+        def forward(self, x):
+            h = self.q(self.fc(x))
+            return self.norm(h.reshape(-1, 2, 4).reshape(-1, 8))
+
+    x = torch.randn(4, 8)
+    m = _calibrated(M(), x)
+    with tempfile.TemporaryDirectory() as d:
+        model = export_onnx_with_io(m, x, os.path.join(d, "m.onnx"), canonical_checks="off")
+    g = model.graph
+    shaped = {vi.name for vi in list(g.input) + list(g.value_info) + list(g.output)
+              if vi.type.tensor_type.HasField("shape")
+              and all(dim.HasField("dim_value") for dim in vi.type.tensor_type.shape.dim)}
+    inits = {i.name for i in g.initializer}
+    missing = [o for n in g.node for o in n.output if o and o not in inits and o not in shaped]
+    assert not missing, missing

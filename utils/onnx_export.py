@@ -443,6 +443,11 @@ def export_onnx_with_io(
     if memory_inputs:
         _mark_memory_inputs(onnx_model, memory_inputs)
 
+    if self_contained:
+        # every tensor gets a shape (value_info): viewers like Netron label every
+        # edge, and consumers (code generators) need no shape inference of their own
+        onnx_model = annotate_shapes(onnx_model)
+
     onnx.save(onnx_model, filepath)
 
     if canonical_checks != "off":
@@ -537,17 +542,79 @@ def load_memory_inputs(onnx_model_or_path: "str | onnx.ModelProto") -> dict:
     return {}
 
 
+def _embedded_feeds(onnx_model: onnx.ModelProto) -> Optional[dict]:
+    """`{input name: array}` from the embedded reference I/O (first input as
+    `dummy_input`, the others as `dummy_input[<name>]`), or None."""
+    props = {p.key: p.value for p in onnx_model.metadata_props}
+    inits = {i.name for i in onnx_model.graph.initializer}
+    names = [i.name for i in onnx_model.graph.input if i.name not in inits]
+    feeds = {}
+    for i, name in enumerate(names):
+        key = "dummy_input" if i == 0 else f"dummy_input[{name}]"
+        if key not in props:
+            return None
+        raw = base64.b64decode(props[key])
+        feeds[name] = np.frombuffer(raw, dtype=np.dtype(props[key + "_dtype"])).reshape(
+            ast.literal_eval(props[key + "_shape"]))
+    return feeds
+
+
+def annotate_shapes(onnx_model: onnx.ModelProto) -> onnx.ModelProto:
+    """Give every tensor in the graph a `value_info` entry with its full shape
+    and dtype, so viewers like Netron show a shape on every edge. Standard
+    shape inference (through the embedded Quantify functions) first; tensors
+    it cannot resolve get their shape from one run of the model on its
+    embedded reference input (`onnx.reference.ReferenceEvaluator`). Returns a
+    new model; the input is not modified."""
+    from onnx.reference import ReferenceEvaluator
+
+    def known(m):
+        out = {}
+        for vi in list(m.graph.input) + list(m.graph.value_info) + list(m.graph.output):
+            t = vi.type.tensor_type
+            if t.HasField("shape") and all(d.HasField("dim_value") for d in t.shape.dim):
+                out[vi.name] = vi
+        return out
+
+    try:
+        model = onnx.shape_inference.infer_shapes(onnx_model, data_prop=True)
+    except Exception:
+        model = onnx.ModelProto()
+        model.CopyFrom(onnx_model)
+    have = known(model)
+    inits = {i.name for i in model.graph.initializer}
+    missing = [o for n in model.graph.node for o in n.output if o and o not in have and o not in inits]
+    feeds = _embedded_feeds(model) if missing else None
+    if missing and feeds is not None:
+        probe = onnx.ModelProto()
+        probe.CopyFrom(model)
+        del probe.graph.output[:]
+        for name in missing:
+            probe.graph.output.append(onnx.helper.make_empty_tensor_value_info(name))
+        values = ReferenceEvaluator(probe).run(None, feeds)
+        stale = set(missing)
+        keep = [vi for vi in model.graph.value_info if vi.name not in stale]
+        del model.graph.value_info[:]
+        model.graph.value_info.extend(keep)
+        for name, v in zip(missing, values):
+            v = np.asarray(v)
+            model.graph.value_info.append(onnx.helper.make_tensor_value_info(
+                name, onnx.helper.np_dtype_to_tensor_dtype(v.dtype), list(v.shape)))
+    return model
+
+
 def save_for_netron(onnx_path: str, out_dir: str, size_threshold: int = 1024) -> str:
     """Write an inspection copy of an exported model that Netron opens
     quickly: every tensor larger than `size_threshold` bytes -- initializers
     AND tensor attributes (FixedPointQuant's `quantized_ints` holds a full
     integer copy of each weight) -- goes to ONE external `<name>.data` file
     next to it, and the base64 reference I/O (`dummy_*` metadata) is dropped.
-    Returns the path of the new `.onnx` (keep the `.data` file beside it)."""
+    Every tensor gets its shape (`annotate_shapes`), so Netron labels every
+    edge. Returns the path of the new `.onnx` (keep the `.data` file beside it)."""
     from onnx import numpy_helper
     from onnx.external_data_helper import convert_model_to_external_data
 
-    model = onnx.load(onnx_path)
+    model = annotate_shapes(onnx.load(onnx_path))
     # onnx only externalizes tensors stored as raw_data; attributes are
     # written as typed int64_data, so re-encode them first.
     for node in model.graph.node:

@@ -26,10 +26,12 @@ so q (with its extra 1/sqrt(dk)) and k reuse `QuantRMSNorm` with frozen gains
 
 The state goes through ONE quantizer on the way in and on the way out
 (`ssm_state_quant`, `qkv_quant` for the conv window), so the exported state
-registers have a single format. softplus and exp have no Quantify equivalent:
-the decay gate exp(-A * softplus(dt)) is one fused elementwise function between
-two fixed-point quantizers (a per-head lookup table in hardware) and exports as
-plain `Softplus`/`Mul`/`Exp`.
+registers have a single format. The decay gate exp(-A * softplus(dt)) is
+`Softplus -> FixedPointQuant -> Quantify::Dense(W = diag(-A)) -> Exp ->
+FixedPointQuant`: the per-head scale -A is the weight of a diagonal Dense layer
+(off-diagonal entries are zero and stay zero -- their gradient is masked), not
+a constant + Neg + Mul. softplus and exp have no Quantify equivalent and export
+as plain `Softplus`/`Exp`.
 
 `load_qwen3_5_layer(path, layer_idx)` builds the layer from a Qwen3.5
 safetensors checkpoint.
@@ -42,7 +44,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from quantizers import FixedPointPerTensorActivationQuant, FixedPointPerTensorWeightQuant
+from quantizers import (FixedPointPerTensorActivationQuant, FixedPointPerTensorBiasQuant,
+                        FixedPointPerTensorWeightQuant)
 from quantizers.activations import QuantSigmoid, QuantSiLU
 from quantizers.fixedpoint_per_tensor import FixedPointPerTensorQuantizer, RoundingMode
 from quantizers.layers import QuantConv1d
@@ -54,10 +57,15 @@ def _act(bits: int) -> qnn.QuantIdentity:
                              return_quant_tensor=False)
 
 
-def _linear(n_in: int, n_out: int, weight_bits: int, clip_pct: float) -> qnn.QuantLinear:
-    return qnn.QuantLinear(n_in, n_out, bias=False, weight_quant=FixedPointPerTensorWeightQuant,
+def _linear(n_in: int, n_out: int, weight_bits: int, clip_pct: float,
+            bias_bits: Optional[int] = None) -> qnn.QuantLinear:
+    """Fixed-point Dense; with `bias_bits` it also has a fixed-point bias."""
+    extra = {} if bias_bits is None else {"bias_quant": FixedPointPerTensorBiasQuant,
+                                          "bias_bit_width": bias_bits}
+    return qnn.QuantLinear(n_in, n_out, bias=bias_bits is not None,
+                           weight_quant=FixedPointPerTensorWeightQuant,
                            weight_bit_width=weight_bits, weight_max_clip_pct=clip_pct,
-                           return_quant_tensor=False)
+                           return_quant_tensor=False, **extra)
 
 
 def _constant_quant(bits: int) -> FixedPointPerTensorQuantizer:
@@ -93,8 +101,8 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         self.qkv_quant = _act(tb)                     # also the conv-window state format
         self.in_proj_z = _linear(hidden_size, value_dim, wb, wc)
         self.in_proj_b = _linear(hidden_size, num_heads, wb, wc)
-        self.in_proj_a = _linear(hidden_size, num_heads, wb, wc)
-        self.a_quant = _act(tb)
+        # dt = in_proj_a(h) + dt_bias: dt_bias is this Dense layer's bias
+        self.in_proj_a = _linear(hidden_size, num_heads, wb, wc, bias_bits=tb)
 
         self.conv1d = QuantConv1d(self.conv_dim, self.conv_dim, conv_kernel, groups=self.conv_dim,
                                   bias=False, weight_quant=FixedPointPerTensorWeightQuant,
@@ -113,12 +121,15 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         self.k_norm.weight.requires_grad_(False)
 
         self.beta_act = QuantSigmoid(bit_width=tb)
-        # decay = exp(-A * softplus(a + dt_bias)), A = exp(A_log)
-        self.dt_bias = nn.Parameter(torch.ones(num_heads))
-        self.dt_bias_quant = _constant_quant(tb)
-        self.A = nn.Parameter(torch.ones(num_heads))
-        self.A_quant = _constant_quant(tb)
+        # decay = exp(-A * softplus(dt)), A = exp(A_log). The per-head scale -A
+        # is a diagonal Dense layer (decay_proj.weight = diag(-A)).
         self.dt_quant = _act(tb)
+        self.softplus_quant = _act(tb)
+        self.decay_proj = _linear(num_heads, num_heads, tb, 0.0)
+        with torch.no_grad():
+            self.decay_proj.weight.copy_(-torch.eye(num_heads))
+        diag = torch.eye(num_heads)
+        self.decay_proj.weight.register_hook(lambda g: g * diag.to(g))  # keep it diagonal
         self.decay_quant = _act(tb)
 
         self.ssm_state_quant = _act(sb)               # recurrent state, in and out
@@ -166,11 +177,12 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         v = v.reshape(-1, nh, d)
 
         beta = self.beta_act(self.in_proj_b(h))
-        dt = self.dt_quant(self.a_quant(self.in_proj_a(h)) + self.dt_bias_quant(self.dt_bias)[0])
-        # One elementwise function per head (a lookup table in hardware). The
-        # intermediate g = -A*softplus(dt) spans ~[-1e4, 0] while decay needs
-        # its values near 0 resolved finely, so g is deliberately not quantized.
-        decay = self.decay_quant(torch.exp(-self.A_quant(self.A)[0] * F.softplus(dt)))
+        dt = self.dt_quant(self.in_proj_a(h))  # bias = dt_bias
+        # g = -A * softplus(dt) as a diagonal Dense layer. g spans ~[-1e4, 0]
+        # while decay needs its values near 0 resolved finely, so g itself is
+        # deliberately not quantized: exp(g) goes straight to decay_quant.
+        g = self.decay_proj(self.softplus_quant(F.softplus(dt)))
+        decay = self.decay_quant(torch.exp(g))
 
         # gated delta rule, one step
         state = self.decayed_state_quant(self.ssm_state_quant(ssm_state) * decay[..., None, None])
@@ -356,8 +368,8 @@ def load_qwen3_5_layer(path: str, layer_idx: int = 0, **kwargs) -> QuantGatedDel
         for name in ("in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"):
             getattr(m, name).weight.copy_(w[f"linear_attn.{name}.weight"])
         m.conv1d.weight.copy_(w["linear_attn.conv1d.weight"])
-        m.dt_bias.copy_(w["linear_attn.dt_bias"])
-        m.A.copy_(w["linear_attn.A_log"].exp())
+        m.in_proj_a.bias.copy_(w["linear_attn.dt_bias"])
+        m.decay_proj.weight.copy_(torch.diag(-w["linear_attn.A_log"].exp()))
         m.attn_norm.weight.copy_(w["linear_attn.norm.weight"])
         for name in ("gate_proj", "up_proj", "down_proj"):
             getattr(m, name).weight.copy_(w[f"mlp.{name}.weight"])

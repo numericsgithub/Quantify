@@ -32,8 +32,8 @@ def _model(**kw):
         m.input_layernorm.weight.uniform_(-0.2, 0.2)
         m.post_attention_layernorm.weight.uniform_(-0.2, 0.2)
         m.attn_norm.weight.uniform_(0.8, 1.2)
-        m.dt_bias.uniform_(-2, 2)
-        m.A.uniform_(0.5, 8)
+        m.in_proj_a.bias.uniform_(-2, 2)  # = dt_bias
+        m.decay_proj.weight.copy_(torch.diag(-torch.empty(NH).uniform_(0.5, 8)))
     return m
 
 
@@ -56,7 +56,8 @@ def _reference(m, x_seq, eps=1e-6):
     q = q * torch.rsqrt((q * q).sum(-1, keepdim=True) + 1e-6) / D ** 0.5
     k = k * torch.rsqrt((k * k).sum(-1, keepdim=True) + 1e-6)
     beta = torch.sigmoid(h @ W["in_proj_b.weight"].T)
-    g = -W["A"] * F.softplus(h @ W["in_proj_a.weight"].T + W["dt_bias"])
+    A = -torch.diagonal(W["decay_proj.weight"])
+    g = -A * F.softplus(h @ W["in_proj_a.weight"].T + W["in_proj_a.bias"])
     S = torch.zeros(1, NH, D, D)
     outs = []
     for t in range(T):
@@ -131,3 +132,34 @@ def test_step_export_marks_state_as_memory_and_matches_torch():
         expected = [t.numpy() for t in m.double()(x[:, 4].double(), conv.double(), ssm.double())]
     for o, e in zip(out, expected):
         assert np.allclose(o, e, rtol=0, atol=1e-9), float(np.abs(o - e).max())
+
+
+def test_decay_scale_is_a_diagonal_dense_layer():
+    m, x = _calibrated(token_bits=24, weight_bits=16, state_bits=32)
+    w = m.decay_proj.weight
+    assert torch.equal(w, torch.diag(torch.diagonal(w)))
+    m.train()
+    m.run_sequence(x[:, :3]).sum().backward()
+    assert torch.equal(w.grad, torch.diag(torch.diagonal(w.grad)))  # off-diagonal gradient masked
+    conv, ssm = m.initial_state(1)
+    with tempfile.TemporaryDirectory() as d:
+        model = export_onnx_with_io(
+            m.eval(), (x[:, 0], conv, ssm), os.path.join(d, "s.onnx"),
+            input_names=["x", "conv_state", "ssm_state"],
+            output_names=["y", "conv_state_out", "ssm_state_out"],
+            memory_inputs={"conv_state": "conv_state_out", "ssm_state": "ssm_state_out"},
+            canonical_checks="warn")
+    producer = {o: n for n in model.graph.node for o in n.output}
+    exp = next(n for n in model.graph.node if n.op_type == "Exp")
+    dense = producer[exp.input[0]]
+    assert dense.op_type == "Dense"
+    assert producer[dense.input[0]].op_type == "FixedPointQuant"  # quantized softplus output
+    softplus = producer[producer[dense.input[0]].input[0]]
+    assert softplus.op_type == "Softplus"
+    assert not any(n.op_type == "Neg" for n in model.graph.node)
+    # dt_bias is the bias of in_proj_a: Dense(x, W, b) -> dt_quant -> Softplus, no Add
+    dt_q = producer[softplus.input[0]]
+    assert dt_q.op_type == "FixedPointQuant"
+    in_proj_a = producer[dt_q.input[0]]
+    assert in_proj_a.op_type == "Dense"
+    assert producer[in_proj_a.input[2]].op_type == "FixedPointQuant"  # quantized bias
