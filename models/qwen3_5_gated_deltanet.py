@@ -21,8 +21,14 @@ form a hardware implementation streams tokens with:
     y      = x1 + down(SiLU(gate(RMSNorm_(1+w)(x1))) * up(.))    QuantRMSNorm, gamma_plus_one
 
 l2norm(v) = v / sqrt(sum v^2 + eps) is an RMSNorm with eps/N and gain 1/sqrt(N),
-so q (with its extra 1/sqrt(dk)) and k reuse `QuantRMSNorm` with frozen gains
-1/dk and 1/sqrt(dk).
+so k reuses `QuantRMSNorm` with the frozen gain 1/sqrt(dk) (the delta rule
+needs unit-length keys). q's constant factor needs no multiplication: q only
+enters core = S^T q, which is linear in q and goes straight into attn_norm, and
+RMSNorm(c*x, eps) = RMSNorm(x, eps / c^2). So q is RMSNorm-ed with gain 1
+instead of the reference's l2norm(q) / sqrt(dk) (= RMSNorm * 1/dk), and
+attn_norm uses eps * dk^2 -- exactly the same function. (The eps matters:
+core is small enough that dropping the factor without moving it into eps
+changes the output.)
 
 The state goes through ONE quantizer on the way in and on the way out
 (`ssm_state_quant`, `qkv_quant` for the conv window), so the exported state
@@ -115,7 +121,7 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         self.k_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb,
                                    input_quant=None, input_from=self.conv_act.output_quant)
         with torch.no_grad():
-            self.q_norm.weight.fill_(1.0 / head_dim)
+            self.q_norm.weight.fill_(1.0)  # 1/dk would be a no-op constant scale (cancelled by attn_norm)
             self.k_norm.weight.fill_(head_dim ** -0.5)
         self.q_norm.weight.requires_grad_(False)
         self.k_norm.weight.requires_grad_(False)
@@ -138,7 +144,9 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         self.delta_quant = _act(sb)
 
         # quantizes the delta-rule output itself (its own input quantizer)
-        self.attn_norm = QuantRMSNorm(head_dim, eps, bit_width=tb)
+        # q has gain 1 instead of 1/dk, so core is dk x larger; RMSNorm(c*x, eps)
+        # = RMSNorm(x, eps / c^2), so eps * dk^2 keeps the math identical.
+        self.attn_norm = QuantRMSNorm(head_dim, eps * head_dim ** 2, bit_width=tb)
         self.z_act = QuantSiLU(bit_width=tb)
         self.gated_quant = _act(tb)
         self.out_proj = _linear(value_dim, hidden_size, wb, wc)
@@ -172,26 +180,27 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         window = torch.cat([self.qkv_quant(conv_state), qkv_new.unsqueeze(-1)], dim=-1)
         mixed = self.conv_act(self.conv1d(window)).squeeze(-1)
         q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
-        q = self.q_norm(q.reshape(-1, nh, d))
-        k = self.k_norm(k.reshape(-1, nh, d))
-        v = v.reshape(-1, nh, d)
+        # per-head row vectors [B, heads, 1, d]: the delta rule below is MatMuls
+        q = self.q_norm(q.reshape(-1, nh, 1, d))
+        k = self.k_norm(k.reshape(-1, nh, 1, d))
+        v = v.reshape(-1, nh, 1, d)
 
-        beta = self.beta_act(self.in_proj_b(h))
+        beta = self.beta_act(self.in_proj_b(h)).reshape(-1, nh, 1, 1)
         dt = self.dt_quant(self.in_proj_a(h))  # bias = dt_bias
         # g = -A * softplus(dt) as a diagonal Dense layer. g spans ~[-1e4, 0]
         # while decay needs its values near 0 resolved finely, so g itself is
         # deliberately not quantized: exp(g) goes straight to decay_quant.
         g = self.decay_proj(self.softplus_quant(F.softplus(dt)))
-        decay = self.decay_quant(torch.exp(g))
+        decay = self.decay_quant(torch.exp(g)).reshape(-1, nh, 1, 1)
 
-        # gated delta rule, one step
-        state = self.decayed_state_quant(self.ssm_state_quant(ssm_state) * decay[..., None, None])
-        kv_mem = self.kv_mem_quant((state * k.unsqueeze(-1)).sum(dim=-2))
-        delta = self.delta_quant((v - kv_mem) * beta.unsqueeze(-1))
-        state = self.ssm_state_quant(state + k.unsqueeze(-1) * delta.unsqueeze(-2))
-        core = (state * q.unsqueeze(-1)).sum(dim=-2)  # quantized by attn_norm's input quantizer
+        # gated delta rule, one step, per head (S: [dk, dv]; k, q, v, delta: rows [1, d])
+        state = self.decayed_state_quant(self.ssm_state_quant(ssm_state) * decay)
+        kv_mem = self.kv_mem_quant(torch.matmul(k, state))                  # (S^T k)^T
+        delta = self.delta_quant((v - kv_mem) * beta)
+        state = self.ssm_state_quant(state + torch.matmul(k.transpose(-1, -2), delta))  # k delta^T
+        core = torch.matmul(q, state)  # (S^T q)^T; quantized by attn_norm's input quantizer
 
-        z = self.z_act(self.in_proj_z(h)).reshape(-1, nh, d)
+        z = self.z_act(self.in_proj_z(h)).reshape(-1, nh, 1, d)
         o = self.gated_quant(self.attn_norm(core) * z).reshape(-1, self.value_dim)
         x1 = self.residual1_quant(x + self.attn_out_quant(self.out_proj(o)))
 
