@@ -176,7 +176,18 @@ class BlockScaledQuantizer(BaseQuantizer):
 
     def _target_scale(self, xb: torch.Tensor) -> torch.Tensor:
         amax = xb.abs().amax(dim=-1, keepdim=True)
-        return amax * self.scale_headroom / component_round_max(self.value_quant)
+        return amax * self.scale_headroom / self._sizing_max()
+
+    def _sizing_max(self) -> float:
+        """What the block max is mapped to. With a scale that rounds UP (power
+        of two, ceil) the rounding limit of the top code (keeps a block whose
+        max sits on the top code stable); with a round-to-nearest scale (e.g.
+        an E4M3 scale) the scale may come out smaller than the target, so size
+        against value_max itself to avoid clipping the block max."""
+        sq = self.scale_quant
+        if isinstance(sq, LNSPerTensorQuantizer) and sq.rounding == "ceil":
+            return component_round_max(self.value_quant)
+        return component_max(self.value_quant)
 
     # --- BaseQuantizer interface ---------------------------------------------
     def _calibrate(self, x: torch.Tensor) -> Any:

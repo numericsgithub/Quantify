@@ -49,7 +49,7 @@ class column_quantizer:
         q = self.quant
         if self.block is None:
             return
-        s = w_group.abs().amax(dim=1, keepdim=True) * q.scale_headroom / component_round_max(q.value_quant)
+        s = w_group.abs().amax(dim=1, keepdim=True) * q.scale_headroom / q._sizing_max()
         sq = q.scale_quant._quantize(s, q.scale_quant._load_calibration())
         self.scale = torch.where(sq > 0, sq, torch.ones_like(sq))
 
