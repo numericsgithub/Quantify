@@ -54,6 +54,8 @@ from __future__ import annotations
 
 from typing import Dict, List, Set
 
+import math
+
 import onnx
 from onnx import TensorProto, helper
 
@@ -657,8 +659,136 @@ def _build_rmsnorm_function() -> onnx.FunctionProto:
     )
 
 
+# ---------------------------------------------------------------------------
+# Quantify::MiniFloatQuant / Quantify::LNSQuant
+# ---------------------------------------------------------------------------
+
+class _Body:
+    """Tiny helper for writing float64 function bodies: every op returns the
+    name of its output; ints from attributes are cast to double."""
+
+    def __init__(self):
+        self.nodes: List[onnx.NodeProto] = []
+        self.n = 0
+
+    def op(self, op_type, *inputs, **attrs):
+        self.n += 1
+        out = f"t{self.n}"
+        self.nodes.append(helper.make_node(op_type, list(inputs), [out], **attrs))
+        return out
+
+    def c(self, value: float):
+        self.n += 1
+        name = f"c{self.n}"
+        self.nodes.extend(_fconst(name, float(value)))
+        return name
+
+    def attr(self, name: str):
+        self.nodes.append(_ref_attr(f"i_{name}", name, "int"))
+        return self.op("CastLike", f"i_{name}", "x")
+
+    def where(self, cond, a, b):
+        return self.op("Where", cond, a, b)
+
+    def pow2(self, e):
+        return self.op("Pow", self.two, e)
+
+
+def _floor_log2(b: _Body, a_safe: str) -> str:
+    """Exact floor(log2 a) for a > 0: Log-based guess corrected against
+    exact powers of two (as in FloatingPointQuant)."""
+    e0 = b.op("Floor", b.op("Div", b.op("Log", a_safe), b.ln2))
+    e1 = b.where(b.op("Greater", b.pow2(e0), a_safe), b.op("Sub", e0, b.one), e0)
+    return b.where(b.op("GreaterOrEqual", a_safe, b.pow2(b.op("Add", e1, b.one))), b.op("Add", e1, b.one), e1)
+
+
+def _build_minifloat_quant_function() -> onnx.FunctionProto:
+    """quantizers/minifloat_per_tensor.py::quantize_minifloat: round half to
+    even to M mantissa bits at exponent max(floor(log2|x|), emin) (subnormals),
+    saturate at (2 - 2^-M) * 2^emax, all times 2^shift; unsigned formats map
+    negatives to 0."""
+    b = _Body()
+    b.two, b.one, b.ln2 = b.c(2.0), b.c(1.0), b.c(math.log(2.0))
+    zero = b.c(0.0)
+    m, emin, emax = b.attr("mantissa_bits"), b.attr("emin"), b.attr("emax")
+    shift, signed = b.attr("shift"), b.attr("signed")
+    a = b.op("Mul", b.op("Abs", "x"), b.pow2(b.op("Neg", shift)))
+    is_zero = b.op("Equal", a, zero)
+    a_safe = b.where(is_zero, b.one, a)
+    ex = b.op("Max", _floor_log2(b, a_safe), emin)
+    ulp = b.pow2(b.op("Sub", ex, m))
+    r = b.op("Mul", b.op("Round", b.op("Div", a, ulp)), ulp)
+    maxv = b.op("Mul", b.op("Sub", b.two, b.pow2(b.op("Neg", m))), b.pow2(emax))
+    mag = b.op("Mul", b.op("Min", r, maxv), b.pow2(shift))
+    neg = b.op("Less", "x", zero)
+    y_signed = b.where(neg, b.op("Neg", mag), mag)
+    y_unsigned = b.where(neg, zero, mag)
+    b.nodes.append(helper.make_node("Where", [b.op("Equal", signed, b.one), y_signed, y_unsigned], ["y"]))
+    return helper.make_function(
+        domain=DOMAIN, fname="MiniFloatQuant", inputs=["x"], outputs=["y"], nodes=b.nodes,
+        opset_imports=_opset(), attributes=["mantissa_bits", "emin", "emax", "shift", "signed"])
+
+
+def _build_lns_quant_function() -> onnx.FunctionProto:
+    """quantizers/lns_per_tensor.py::quantize_lns: exponent t = log2|x| * 2^F
+    rounded per `rounding_code` (0 log, 1 linear, 2 ceil, 3 floor; ceil/floor
+    exact against powers of two when F = 0), clamped to the code window,
+    zero code / sign as configured."""
+    b = _Body()
+    b.two, b.one, b.ln2 = b.c(2.0), b.c(1.0), b.c(math.log(2.0))
+    zero, half = b.c(0.0), b.c(0.5)
+    f, kmax, kmin = b.attr("fraction_bits"), b.attr("e_max_code"), b.attr("e_min_code")
+    signed, zcode, rc = b.attr("signed"), b.attr("zero_code"), b.attr("rounding_code")
+    step = b.pow2(f)
+    b.nodes.extend(_ref_tensor("frac_table", "frac_table"))   # 2^(r/2^F), r = 0..2^F-1 (float64)
+
+    def grid(k):
+        """2^(k / 2^F) = 2^q * table[r] -- same numbers as quantize_lns (exact)."""
+        q = b.op("Floor", b.op("Div", k, step))
+        r = b.op("Cast", b.op("Sub", k, b.op("Mul", q, step)), to=TensorProto.INT64)
+        return b.op("Mul", b.op("Gather", "frac_table", r), b.pow2(q))
+
+    a = b.op("Abs", "x")
+    pos = b.op("Greater", a, zero)
+    a_safe = b.where(pos, a, b.one)
+    t = b.op("Mul", b.op("Div", b.op("Log", a_safe), b.ln2), step)
+    k_log, k_ceil, k_floor = b.op("Round", t), b.op("Ceil", t), b.op("Floor", t)
+    lo = k_floor
+    lo1 = b.op("Add", lo, b.one)
+    v_lo, v_hi = grid(lo), grid(lo1)
+    k_lin = b.where(b.op("LessOrEqual", b.op("Sub", a_safe, v_lo), b.op("Sub", v_hi, a_safe)), lo, lo1)
+    # F = 0: exact against powers of two
+    km1 = b.op("Sub", k_ceil, b.one)
+    kc = b.where(b.op("GreaterOrEqual", b.pow2(km1), a_safe), km1, k_ceil)
+    kc = b.where(b.op("Less", b.pow2(kc), a_safe), b.op("Add", kc, b.one), kc)
+    kf = b.where(b.op("Greater", b.pow2(k_floor), a_safe), b.op("Sub", k_floor, b.one), k_floor)
+    kf = b.where(b.op("LessOrEqual", b.pow2(b.op("Add", kf, b.one)), a_safe), b.op("Add", kf, b.one), kf)
+    f0 = b.op("Equal", f, zero)
+    k_ceil = b.where(f0, kc, k_ceil)
+    k_floor = b.where(f0, kf, k_floor)
+    k = b.where(b.op("Equal", rc, zero), k_log,
+                b.where(b.op("Equal", rc, b.one), k_lin,
+                        b.where(b.op("Equal", rc, b.two), k_ceil, k_floor)))
+    k = b.op("Min", k, kmax)
+    small = b.op("Less", k, kmin)
+    mag = grid(b.op("Max", k, kmin))
+    v_min = grid(kmin)
+    not_ceil = b.op("Not", b.op("Equal", rc, b.two))
+    to_zero = b.op("And", b.op("And", small, b.op("Less", a, b.op("Mul", v_min, half))), not_ceil)
+    zeroed = b.where(b.op("Or", to_zero, b.op("Not", pos)), zero, mag)
+    no_zero_code = b.where(pos, mag, v_min)
+    mag = b.where(b.op("Equal", zcode, b.one), zeroed, no_zero_code)
+    y_signed = b.where(b.op("Less", "x", zero), b.op("Neg", mag), mag)
+    b.nodes.append(helper.make_node("Where", [b.op("Equal", signed, b.one), y_signed, mag], ["y"]))
+    return helper.make_function(
+        domain=DOMAIN, fname="LNSQuant", inputs=["x"], outputs=["y"], nodes=b.nodes, opset_imports=_opset(),
+        attributes=["fraction_bits", "e_max_code", "e_min_code", "signed", "zero_code", "rounding_code", "frac_table"])
+
+
 _BUILDERS = {
     "FixedPointQuant": lambda: _build_fixed_point_quant_function(),
+    "MiniFloatQuant": _build_minifloat_quant_function,
+    "LNSQuant": _build_lns_quant_function,
     "RMSNorm": _build_rmsnorm_function,
     "Relu6": _build_relu6_function,
     "SiLU": _build_silu_function,

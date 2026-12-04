@@ -267,7 +267,7 @@ def activation_module_findings(rejected, warn_only, record, model_output):
 _COMPUTE_OPS = {("", "Conv"), ("", "ConvTranspose"), (QUANTIFY, "Dense"), ("", "Gemm"), ("", "MatMul"),
                 (QUANTIFY, "RMSNorm")}
 _QUANT_OPS = {(QUANTIFY, "FixedPointQuant"), (QUANTIFY, "CoefficientQuant"),
-              (QUANTIFY, "FloatingPointQuant")}
+              (QUANTIFY, "FloatingPointQuant"), (QUANTIFY, "LNSQuant"), (QUANTIFY, "MiniFloatQuant")}
 _PLAIN_ACT_OPS = {"Relu", "Sigmoid", "Tanh", "LeakyRelu", "Softmax", "LogSoftmax", "HardSwish",
                   "HardSigmoid", "Clip", "Elu", "Selu", "Celu", "Gelu", "Mish", "Softplus",
                   "Softsign", "PRelu", "ThresholdedRelu"}
@@ -426,7 +426,7 @@ def _check_graph_inputs(G: _Graph, skip: frozenset = frozenset()) -> List[str]:
         while frontier:
             name, chain = frontier.pop()
             for n in G.consumers.get(name, []):
-                if _key(n) in {(QUANTIFY, "FixedPointQuant"), (QUANTIFY, "FloatingPointQuant")}:
+                if _key(n) in _QUANT_OPS - {(QUANTIFY, "CoefficientQuant")}:
                     frontier.append((n.output[0], chain + [_label(n)]))
                 elif _key(n) not in _COMPUTE_OPS:
                     tail = _describe_tail(G, n)

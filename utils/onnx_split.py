@@ -38,7 +38,7 @@ from onnx import helper
 
 from utils.onnx_export import MEMORY_INPUTS_KEY, _embedded_feeds, annotate_shapes
 
-QUANT_OPS = {("Quantify", "FixedPointQuant"), ("Quantify", "FloatingPointQuant"), ("Quantify", "CoefficientQuant")}
+QUANT_OPS = {("Quantify", op) for op in ("FixedPointQuant", "FloatingPointQuant", "CoefficientQuant", "LNSQuant", "MiniFloatQuant")}
 _PASS_THROUGH = {"Reshape", "Squeeze", "Unsqueeze", "Transpose", "Identity", "Split", "Slice", "Concat",
                  "Flatten", "Gather"}
 

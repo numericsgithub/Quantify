@@ -27,6 +27,9 @@ from quantizers.activations import (
     QuantHardSigmoid,
 )
 from quantizers.rmsnorm import QuantRMSNorm, RMSNormFixedPointFormat
+from quantizers.lns_per_tensor import LNSPerTensorQuantizer, LNSPerTensorActivationQuant, LNSPerTensorWeightQuant, quantize_lns
+from quantizers.minifloat_per_tensor import MiniFloatPerTensorQuantizer, MiniFloatPerTensorActivationQuant, MiniFloatPerTensorWeightQuant, quantize_minifloat
+from quantizers.block_scaled import BlockScaledQuantizer, BlockScaledActivationQuant, BlockScaledWeightQuant, make_block_scaled
 
 __all__ = [
     "CoefficientPerTensorWeightQuant",
@@ -55,4 +58,16 @@ __all__ = [
     "QuantHardSigmoid",
     "QuantRMSNorm",
     "RMSNormFixedPointFormat",
+    "LNSPerTensorQuantizer",
+    "LNSPerTensorActivationQuant",
+    "LNSPerTensorWeightQuant",
+    "quantize_lns",
+    "MiniFloatPerTensorQuantizer",
+    "MiniFloatPerTensorActivationQuant",
+    "MiniFloatPerTensorWeightQuant",
+    "quantize_minifloat",
+    "BlockScaledQuantizer",
+    "BlockScaledActivationQuant",
+    "BlockScaledWeightQuant",
+    "make_block_scaled",
 ]
