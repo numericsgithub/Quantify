@@ -47,19 +47,20 @@ GGUF_BPW = {"F32": 32, "F16": 16, "BF16": 16, "Q8_0": 8.5, "Q6_K": 6.5625, "Q5_K
 
 
 def load_text_ids(model_dir: str, paths: List[str], n: int) -> List[torch.Tensor]:
-    from tokenizers import Tokenizer
-    tok = Tokenizer.from_file(os.path.join(model_dir, "tokenizer.json"))
-    return [torch.tensor(tok.encode(open(p).read()).ids[:n]) for p in paths]
+    from models.qwen3_5_gated_deltanet import qwen3_5_tokenize
+    return [qwen3_5_tokenize(model_dir, open(p).read())[:n] for p in paths]
 
 
 def hf_text_model(model_dir: str):
     from safetensors.torch import load_file
     from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
-    cfg = json.load(open(os.path.join(model_dir, "config.json")))["text_config"]
+    from models.qwen3_5_gated_deltanet import qwen3_5_text_prefix
+    cfg = json.load(open(os.path.join(model_dir, "config.json")))
+    cfg = cfg.get("text_config", cfg)  # multimodal checkpoints nest the text config
     model = Qwen3_5TextModel(Qwen3_5TextConfig(**cfg)).float().eval()
     weights = sorted(glob.glob(os.path.join(model_dir, "*.safetensors")))[0]
-    prefix = "model.language_model."
+    prefix = qwen3_5_text_prefix(weights)
     sd = {k[len(prefix):]: v.float() for k, v in load_file(weights).items() if k.startswith(prefix)}
     missing, _ = model.load_state_dict(sd, strict=False)
     assert not missing, missing[:5]
@@ -184,6 +185,9 @@ def main():
     ap.add_argument("--layer", type=int, default=0)
     ap.add_argument("--gguf", nargs="*", default=[], help="label=path.gguf")
     ap.add_argument("--mlx", nargs="*", default=[], help="label=path/model.safetensors[:bits]")
+    ap.add_argument("--self-quant", nargs="*", default=[],
+                    help="llama.cpp block formats (Q8_0, Q5_1, Q5_0, Q4_1, Q4_0) applied to the layer's own "
+                         "float weights with gguf-py (for checkpoints without published quantizations)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
     torch.set_num_threads(min(64, os.cpu_count() or 1))
@@ -198,6 +202,18 @@ def main():
         r.update(weight_bits_per_weight=bpw, types=types)
         results[label] = r
         print(label, json.dumps({k: v for k, v in r.items() if k != "types"}), flush=True)
+        json.dump(results, open(args.out, "w"), indent=1)
+    for qtype in args.self_quant:
+        from gguf import GGMLQuantizationType
+        from gguf.quants import dequantize, quantize
+        sd = bench.model.layers[args.layer].state_dict()
+        t = GGMLQuantizationType[qtype]
+        w = {k: torch.from_numpy(np.array(dequantize(quantize(sd[k].numpy(), t), t), dtype=np.float32))
+             for k in GGUF_NAMES.values()}
+        r = bench.score(bench.float_layer_fn(w))
+        r.update(weight_bits_per_weight=GGUF_BPW[qtype])
+        results[qtype] = r
+        print(qtype, json.dumps(r), flush=True)
         json.dump(results, open(args.out, "w"), indent=1)
     for spec in args.mlx:
         label, path = spec.split("=", 1)

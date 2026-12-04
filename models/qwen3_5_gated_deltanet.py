@@ -292,12 +292,49 @@ def smooth_equalize(m: QuantGatedDeltaNetDecoderStep, x_seq: torch.Tensor, alpha
     m.conv1d.weight.mul_(s[:, None, None])
 
 
+# Where the text model's weights live: the multimodal checkpoints
+# (Qwen3_5ForConditionalGeneration) nest it under `model.language_model.`, a
+# text-only Qwen3_5ForCausalLM uses `model.`.
+_TEXT_PREFIXES = ("model.language_model.", "model.")
+
+
+def qwen3_5_text_prefix(path: str) -> str:
+    """`model.language_model.` or `model.`, whichever the checkpoint uses."""
+    from safetensors import safe_open
+    with safe_open(path, "pt") as f:
+        keys = list(f.keys())
+    for p in _TEXT_PREFIXES:
+        if any(k.startswith(p + "layers.") for k in keys):
+            return p
+    raise ValueError(f"{path}: no Qwen3.5 decoder layers found")
+
+
 def qwen3_5_layer_weights(path: str, layer_idx: int = 0) -> Dict[str, torch.Tensor]:
     """Float32 weights of one decoder layer from a Qwen3.5 safetensors file."""
     from safetensors import safe_open
-    prefix = f"model.language_model.layers.{layer_idx}."
+    prefix = f"{qwen3_5_text_prefix(path)}layers.{layer_idx}."
     with safe_open(path, "pt") as f:
         return {k[len(prefix):]: f.get_tensor(k).float() for k in f.keys() if k.startswith(prefix)}
+
+
+def qwen3_5_embedding(path: str) -> torch.Tensor:
+    """Float32 token embedding matrix [vocab, hidden] (= the tied LM head)."""
+    from safetensors import safe_open
+    with safe_open(path, "pt") as f:
+        return f.get_tensor(qwen3_5_text_prefix(path) + "embed_tokens.weight").float()
+
+
+def qwen3_5_tokenize(model_dir: str, text: str) -> torch.Tensor:
+    """Token ids of `text` with the checkpoint's tokenizer (tokenizer.json if
+    present, else transformers' AutoTokenizer, e.g. a ByT5-style byte tokenizer)."""
+    import os
+    path = os.path.join(model_dir, "tokenizer.json")
+    if os.path.exists(path):
+        from tokenizers import Tokenizer
+        return torch.tensor(Tokenizer.from_file(path).encode(text).ids)
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(model_dir)
+    return torch.tensor(tok.encode(text, add_special_tokens=False))
 
 
 def load_qwen3_5_layer(path: str, layer_idx: int = 0, **kwargs) -> QuantGatedDeltaNetDecoderStep:

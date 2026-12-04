@@ -22,7 +22,7 @@ import torch
 
 sys.path.insert(0, os.path.dirname(__file__))
 
-from models.qwen3_5_gated_deltanet import calibrate_on_sequence, load_qwen3_5_layer, smooth_equalize  # noqa: E402
+from models.qwen3_5_gated_deltanet import calibrate_on_sequence, load_qwen3_5_layer, smooth_equalize, qwen3_5_embedding, qwen3_5_tokenize  # noqa: E402
 from quantizers.manager import QuantizerManager  # noqa: E402
 from utils.onnx_export import export_onnx_with_io, save_for_netron  # noqa: E402
 from utils.ptq_tuning import fixed_point_quantizers, set_format  # noqa: E402
@@ -48,12 +48,8 @@ def main():
     if key:
         formats = formats[key]["formats"]
 
-    from safetensors import safe_open
-    from tokenizers import Tokenizer
-    with safe_open(weights, "pt") as f:
-        embed = f.get_tensor("model.language_model.embed_tokens.weight").float()
-    tok = Tokenizer.from_file(os.path.join(args.model_dir, "tokenizer.json"))
-    ids = torch.tensor(tok.encode(open(args.calib_text).read()).ids[:args.calib_tokens])
+    embed = qwen3_5_embedding(weights)
+    ids = qwen3_5_tokenize(args.model_dir, open(args.calib_text).read())[:args.calib_tokens]
 
     QuantizerManager().reset()
     layer = load_qwen3_5_layer(weights, 0, token_bits=24, weight_bits=16, state_bits=32)

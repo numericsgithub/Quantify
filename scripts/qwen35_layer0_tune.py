@@ -30,7 +30,7 @@ import torch
 sys.path.insert(0, os.path.dirname(__file__))
 from qwen35_layer0_bench import Bench  # noqa: E402
 
-from models.qwen3_5_gated_deltanet import load_qwen3_5_layer, smooth_equalize  # noqa: E402
+from models.qwen3_5_gated_deltanet import load_qwen3_5_layer, smooth_equalize, qwen3_5_embedding, qwen3_5_tokenize  # noqa: E402
 from quantizers.manager import QuantizerManager  # noqa: E402
 from utils.ptq_tuning import (  # noqa: E402
     allocate_bits, fixed_point_quantizers, restore, sensitivity_profile, snapshot, tune_lsbs)
@@ -77,12 +77,8 @@ def main():
     torch.set_num_threads(min(64, os.cpu_count() or 1))
     weights = sorted(glob.glob(os.path.join(args.model_dir, "*.safetensors")))[0]
 
-    from safetensors import safe_open
-    from tokenizers import Tokenizer
-    with safe_open(weights, "pt") as f:
-        embed = f.get_tensor("model.language_model.embed_tokens.weight").float()
-    tok = Tokenizer.from_file(os.path.join(args.model_dir, "tokenizer.json"))
-    ids = torch.tensor(tok.encode(open(args.calib_text).read()).ids[:args.calib_tokens])
+    embed = qwen3_5_embedding(weights)
+    ids = qwen3_5_tokenize(args.model_dir, open(args.calib_text).read())[:args.calib_tokens]
 
     QuantizerManager().reset()
     layer = load_qwen3_5_layer(weights, 0, token_bits=24, weight_bits=16, state_bits=32)
@@ -99,7 +95,7 @@ def main():
     obj_in = [t[pick] for t in batch]
     # Recurrent objective: several text segments run token by token from zero
     # state, so error that accumulates in the recurrent state is seen.
-    obj_ids = torch.cat([torch.tensor(tok.encode(open(p).read()).ids) for p in args.objective_texts])
+    obj_ids = torch.cat([qwen3_5_tokenize(args.model_dir, open(p).read()) for p in args.objective_texts])
     n = args.objective_seqs * args.objective_len
     assert len(obj_ids) >= n, f"objective texts have {len(obj_ids)} tokens, need {n}"
     x_obj = embed[obj_ids[:n]].reshape(args.objective_seqs, args.objective_len, -1)
