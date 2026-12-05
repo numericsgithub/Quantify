@@ -130,7 +130,7 @@ ONNX == torch bit-exact on the embedded reference I/O.
 
 ## Qwen3.5-0.8B layer 0 (bigger model check)
 
-Layer 0 of Qwen3.5-0.8B (hidden 1024, 16 DeltaNet heads of 128x128, MLP 3584, 22.6 M weights). No tuned
+Layer 0 of Qwen3.5-0.8B (hidden 1024, 16 DeltaNet heads of 128x128, MLP 3584, 21.6 M weights, ~22.6 M multiplies per token). No tuned
 formats: the per-tensor quantizers are plainly calibrated (`--weight-bits 8/6/4`, tokens 24 b, state
 32 b), and the block variants are swapped into the 8-bit one. Same benchmark (full float model, 2 x 1024
 tokens), raw data `qwen35_0.8b_layer0_formats.jsonl`.
@@ -159,7 +159,7 @@ What the bigger model adds:
 - **The state matters more with 128x128 heads:** MXINT8 state costs (2.05e-2 -> 2.8e-2), MXINT4 state is
   broken. This is the setting where a recent-write window (break-even W ~ 16 here) or per-head bit
   allocation (GGA, LeapQuant) could pay off. Open point.
-- 22.6 M weights = 141-181 Mbit for one layer: on an xcvu3p (~25 Mbit BRAM + 90 Mbit URAM), even layer 0
+- 21.6 M weights = 101-181 Mbit for one layer (4.25-8 b): on an xcvu3p (~25 Mbit BRAM + 90 Mbit URAM), even layer 0
   of 0.8B needs off-chip weights or 4-bit formats. The weight format is the lever.
 
 ## Formats
