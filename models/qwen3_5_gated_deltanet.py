@@ -147,6 +147,7 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
                                   bias=False, weight_quant=FixedPointPerTensorWeightQuant,
                                   weight_bit_width=wb, weight_max_clip_pct=wc, return_quant_tensor=False)
         self.conv_act = QuantSiLU(bit_width=tb)
+        self.conv_taps: Optional[nn.ModuleList] = None  # see split_conv_taps()
 
         # q / k are slices of the conv activation's (already quantized) output
         self.q_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb,
@@ -227,6 +228,36 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         ssm = torch.zeros(batch, self.num_heads, self.head_dim, self.head_dim, device=device)
         return conv, ssm
 
+    def split_conv_taps(self) -> None:
+        """Replace the kernel-K depthwise conv over the concatenated window by K
+        depthwise kernel-1 convs, one per tap (taps from conv_state, then the new
+        projection), summed with Adds: conv_act(sum_j w_j * tap_j).
+
+        For hardware that streams pixel by pixel: the window Concat on the time
+        axis in front of the conv disappears (the conv_state_out shift stays).
+        Call after calibration: every tap conv gets an exact copy of the
+        calibrated conv weight quantizer state, so the quantized weights and
+        the result are bit-identical to the kernel-K conv."""
+        src = next(m for m in self.conv1d.weight_quant.modules()
+                   if isinstance(m, FixedPointPerTensorQuantizer))
+        if not src.search_done_value:
+            raise RuntimeError("split_conv_taps() needs a calibrated conv1d weight quantizer")
+        taps = nn.ModuleList()
+        for j in range(self.conv_kernel):
+            conv = QuantConv1d(self.conv_dim, self.conv_dim, 1, groups=self.conv_dim, bias=False,
+                               weight_quant=FixedPointPerTensorWeightQuant,
+                               weight_bit_width=int(src.bit_width), return_quant_tensor=False)
+            conv.to(self.conv1d.weight.device)
+            with torch.no_grad():
+                conv.weight.copy_(self.conv1d.weight[:, :, j:j + 1])
+            q = next(m for m in conv.weight_quant.modules() if isinstance(m, FixedPointPerTensorQuantizer))
+            q.bit_width = src.bit_width
+            q.load_state_dict(src.state_dict())
+            q.set_search_done(True)
+            taps.append(conv)
+        taps.train(self.training)
+        self.conv_taps = taps
+
     def forward(self, x: torch.Tensor, conv_state: torch.Tensor, ssm_state: torch.Tensor):
         """x [B, hidden], conv_state [B, conv_dim, K-1], ssm_state [B, heads, dk, dv]."""
         nh, d = self.num_heads, self.head_dim
@@ -242,7 +273,13 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         taps = torch.split(self.qkv_quant(conv_state), 1, dim=2)
         window = torch.cat([*taps, qkv_new], dim=2)
         conv_state_out = torch.cat([*taps[1:], qkv_new], dim=2)
-        mixed = self.conv_act(self.conv1d(window)).squeeze(2)
+        if self.conv_taps is None:
+            mixed = self.conv_act(self.conv1d(window)).squeeze(2)
+        else:  # per-tap kernel-1 depthwise convs + Adds: no Concat in front of a conv
+            acc = None
+            for conv, tap in zip(self.conv_taps, [*taps, qkv_new]):
+                acc = conv(tap) if acc is None else acc + conv(tap)
+            mixed = self.conv_act(acc).squeeze(2)
         q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=1)
         # per-head row vectors [B, heads, 1, d]: the delta rule below is MatMuls
         q = self.q_norm(q.reshape(-1, nh, 1, d))

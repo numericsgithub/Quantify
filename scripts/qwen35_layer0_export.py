@@ -8,7 +8,7 @@ optionally scores it with `scripts/qwen35_layer0_bench.py`, and writes the
 one-step ONNX plus a Netron copy (weights in an external file).
 
 Usage:
-    python scripts/qwen35_layer0_export.py --model-dir DIR --formats tuned_results.json:35dB --out OUT [--smooth 0.5] [--bench]
+    python scripts/qwen35_layer0_export.py --model-dir DIR --formats tuned_results.json:35dB --out OUT [--smooth 0.5] [--bench] [--conv-taps]
 """
 from __future__ import annotations
 
@@ -38,6 +38,9 @@ def main():
     ap.add_argument("--calib-text", default="docs/llm/qat_brevitas_guide.md")
     ap.add_argument("--calib-tokens", type=int, default=128)
     ap.add_argument("--bench", action="store_true")
+    ap.add_argument("--conv-taps", action="store_true",
+                    help="export the causal conv as one depthwise kernel-1 conv per tap + Adds "
+                         "(no window Concat in front of a conv; bit-identical, see split_conv_taps)")
     args = ap.parse_args()
     torch.set_num_threads(min(64, os.cpu_count() or 1))
     os.makedirs(args.out, exist_ok=True)
@@ -63,6 +66,8 @@ def main():
     assert not missing, f"formats do not match the layer's quantizers: {sorted(missing)}"
     for n, (bw, lsb) in formats.items():
         set_format(quants[n], bw, lsb)
+    if args.conv_taps:
+        layer.split_conv_taps()
 
     name = args.name or "qwen35_layer0_tuned"
     report = {"formats": formats}
