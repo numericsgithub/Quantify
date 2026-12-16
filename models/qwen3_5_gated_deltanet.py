@@ -148,6 +148,7 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
                                   weight_bit_width=wb, weight_max_clip_pct=wc, return_quant_tensor=False)
         self.conv_act = QuantSiLU(bit_width=tb)
         self.conv_taps: Optional[nn.ModuleList] = None  # see split_conv_taps()
+        self.conv_state_on_features = False             # conv_state [B, (K-1)*C, 1], see split_conv_taps()
 
         # q / k are slices of the conv activation's (already quantized) output
         self.q_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb,
@@ -224,11 +225,14 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
                 lin.weight.copy_((lin.weight.to(torch.float64) @ H / hb).to(lin.weight.dtype))
 
     def initial_state(self, batch: int = 1, device=None) -> Tuple[torch.Tensor, torch.Tensor]:
-        conv = torch.zeros(batch, self.conv_dim, self.conv_kernel - 1, device=device)
+        if self.conv_state_on_features:
+            conv = torch.zeros(batch, (self.conv_kernel - 1) * self.conv_dim, 1, device=device)
+        else:
+            conv = torch.zeros(batch, self.conv_dim, self.conv_kernel - 1, device=device)
         ssm = torch.zeros(batch, self.num_heads, self.head_dim, self.head_dim, device=device)
         return conv, ssm
 
-    def split_conv_taps(self) -> None:
+    def split_conv_taps(self, state_on_features: bool = False) -> None:
         """Replace the kernel-K depthwise conv over the concatenated window by K
         depthwise kernel-1 convs, one per tap (taps from conv_state, then the new
         projection), summed with Adds: conv_act(sum_j w_j * tap_j).
@@ -237,7 +241,13 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         axis in front of the conv disappears (the conv_state_out shift stays).
         Call after calibration: every tap conv gets an exact copy of the
         calibrated conv weight quantizer state, so the quantized weights and
-        the result are bit-identical to the kernel-K conv."""
+        the result are bit-identical to the kernel-K conv.
+
+        state_on_features: store the conv state as ONE pixel, conv_state
+        [B, (K-1)*C, 1] = the K-1 past projections one after another as
+        features (oldest first; = old layout .transpose(1, 2).reshape). Its
+        Split / Concat then run on the feature axis, so nothing in the graph
+        works along the time axis. Changes the state interface layout."""
         src = next(m for m in self.conv1d.weight_quant.modules()
                    if isinstance(m, FixedPointPerTensorQuantizer))
         if not src.search_done_value:
@@ -257,6 +267,7 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
             taps.append(conv)
         taps.train(self.training)
         self.conv_taps = taps
+        self.conv_state_on_features = bool(state_on_features)
 
     def forward(self, x: torch.Tensor, conv_state: torch.Tensor, ssm_state: torch.Tensor):
         """x [B, hidden], conv_state [B, conv_dim, K-1], ssm_state [B, heads, dk, dv]."""
@@ -265,14 +276,20 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         h = self._rotate("h", self.input_layernorm(x))
 
         # causal depthwise conv over [previous K-1 projections, this one]
-        # The delay line is built only from Split/Concat on the time axis:
-        # conv_state [B, C, K-1] -> K-1 taps [B, C, 1]; the conv window is
-        # [taps..., new] and the next state is [taps[1:]..., new].
-        # (axis 2 written explicitly, so every Split/Concat/Unsqueeze says axis=2)
+        # The delay line is built only from Split/Concat: conv_state -> K-1 taps
+        # [B, C, 1]; the conv window is [taps..., new] and the next state is
+        # [taps[1:]..., new]. Default layout [B, C, K-1] (time axis 2); with
+        # split_conv_taps(state_on_features=True) [B, (K-1)*C, 1] (feature axis 1)
+        # and no window at all (one kernel-1 conv per tap).
         qkv_new = self.qkv_quant(self.in_proj_qkv(h)).unsqueeze(2)
-        taps = torch.split(self.qkv_quant(conv_state), 1, dim=2)
-        window = torch.cat([*taps, qkv_new], dim=2)
-        conv_state_out = torch.cat([*taps[1:], qkv_new], dim=2)
+        if self.conv_state_on_features:  # state = one pixel, taps one after another as features
+            taps = torch.split(self.qkv_quant(conv_state), self.conv_dim, dim=1)
+            window = None
+            conv_state_out = torch.cat([*taps[1:], qkv_new], dim=1)
+        else:
+            taps = torch.split(self.qkv_quant(conv_state), 1, dim=2)
+            window = torch.cat([*taps, qkv_new], dim=2)
+            conv_state_out = torch.cat([*taps[1:], qkv_new], dim=2)
         if self.conv_taps is None:
             mixed = self.conv_act(self.conv1d(window)).squeeze(2)
         else:  # per-tap kernel-1 depthwise convs + Adds: no Concat in front of a conv

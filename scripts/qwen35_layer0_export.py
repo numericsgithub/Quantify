@@ -41,6 +41,9 @@ def main():
     ap.add_argument("--conv-taps", action="store_true",
                     help="export the causal conv as one depthwise kernel-1 conv per tap + Adds "
                          "(no window Concat in front of a conv; bit-identical, see split_conv_taps)")
+    ap.add_argument("--conv-state-features", action="store_true",
+                    help="with --conv-taps: conv_state as one pixel [1, (K-1)*C, 1] (Split/Concat on the "
+                         "feature axis instead of the time axis)")
     args = ap.parse_args()
     torch.set_num_threads(min(64, os.cpu_count() or 1))
     os.makedirs(args.out, exist_ok=True)
@@ -67,7 +70,7 @@ def main():
     for n, (bw, lsb) in formats.items():
         set_format(quants[n], bw, lsb)
     if args.conv_taps:
-        layer.split_conv_taps()
+        layer.split_conv_taps(state_on_features=args.conv_state_features)
 
     name = args.name or "qwen35_layer0_tuned"
     report = {"formats": formats}
