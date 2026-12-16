@@ -44,7 +44,12 @@ def main():
     ap.add_argument("--conv-state-features", action="store_true",
                     help="with --conv-taps: conv_state as one pixel [1, (K-1)*C, 1] (Split/Concat on the "
                          "feature axis instead of the time axis)")
+    ap.add_argument("--qkv-streams", action="store_true",
+                    help="with --conv-taps: q, k, v as separate streams from the input projection on "
+                         "(no Split of the conv output; conv_state_q/k/v instead of one conv_state)")
     args = ap.parse_args()
+    if args.qkv_streams and (not args.conv_taps or args.conv_state_features):
+        ap.error("--qkv-streams needs --conv-taps (without --conv-state-features)")
     torch.set_num_threads(min(64, os.cpu_count() or 1))
     os.makedirs(args.out, exist_ok=True)
     weights = sorted(glob.glob(os.path.join(args.model_dir, "*.safetensors")))[0]
@@ -71,6 +76,8 @@ def main():
         set_format(quants[n], bw, lsb)
     if args.conv_taps:
         layer.split_conv_taps(state_on_features=args.conv_state_features)
+    if args.qkv_streams:
+        layer.split_qkv_streams()
 
     name = args.name or "qwen35_layer0_tuned"
     report = {"formats": formats}
@@ -81,17 +88,19 @@ def main():
             report["bench"] = bench.score(lambda x: layer.run_sequence(x))
         print("bench:", report["bench"], flush=True)
 
-    conv, ssm = layer.initial_state(1)
+    states = layer.initial_state(1)
     x = embed[ids[:9]][None]
     with torch.no_grad():
-        for t in range(8):
-            _, conv, ssm = layer(x[:, t], conv, ssm)
+        for t in range(8):  # a realistic, non-zero state for the embedded reference I/O
+            _, *states = layer(x[:, t], *states)
+    state_names = (["conv_state_q", "conv_state_k", "conv_state_v"] if args.qkv_streams
+                   else ["conv_state"]) + ["ssm_state"]
     path = os.path.join(args.out, name + ".onnx")
     export_onnx_with_io(
-        layer, (x[:, 8], conv, ssm), path,
-        input_names=["x", "conv_state", "ssm_state"],
-        output_names=["y", "conv_state_out", "ssm_state_out"],
-        memory_inputs={"conv_state": "conv_state_out", "ssm_state": "ssm_state_out"},
+        layer, (x[:, 8], *states), path,
+        input_names=["x", *state_names],
+        output_names=["y", *(n + "_out" for n in state_names)],
+        memory_inputs={n: n + "_out" for n in state_names},
         canonical_checks="warn")
     report["onnx"] = path
     report["netron"] = save_for_netron(path, os.path.join(args.out, "netron"))

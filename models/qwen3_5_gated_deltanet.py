@@ -98,6 +98,18 @@ def _linear(n_in: int, n_out: int, weight_bits: int, clip_pct: float,
                            return_quant_tensor=False, **extra)
 
 
+def _fixed_quant_of(module: nn.Module) -> FixedPointPerTensorQuantizer:
+    return next(m for m in module.modules() if isinstance(m, FixedPointPerTensorQuantizer))
+
+
+def _copy_fixed_quant(dst: nn.Module, src: FixedPointPerTensorQuantizer) -> None:
+    """Give the fixed-point quantizer inside `dst` exactly `src`'s calibrated state (format)."""
+    q = _fixed_quant_of(dst)
+    q.bit_width = src.bit_width
+    q.load_state_dict(src.state_dict())
+    q.set_search_done(True)
+
+
 def _constant_quant(bits: int) -> FixedPointPerTensorQuantizer:
     return FixedPointPerTensorQuantizer(bit_width=bits, rounding_mode=RoundingMode.ROUND,
                                         quantizer_role="weight", constant_ok=True)
@@ -149,6 +161,7 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         self.conv_act = QuantSiLU(bit_width=tb)
         self.conv_taps: Optional[nn.ModuleList] = None  # see split_conv_taps()
         self.conv_state_on_features = False             # conv_state [B, (K-1)*C, 1], see split_conv_taps()
+        self.qkv_streams: Optional[nn.ModuleDict] = None  # see split_qkv_streams()
 
         # q / k are slices of the conv activation's (already quantized) output
         self.q_norm = QuantRMSNorm(head_dim, eps / head_dim, bit_width=tb,
@@ -225,6 +238,11 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
                 lin.weight.copy_((lin.weight.to(torch.float64) @ H / hb).to(lin.weight.dtype))
 
     def initial_state(self, batch: int = 1, device=None) -> Tuple[torch.Tensor, torch.Tensor]:
+        if self.qkv_streams is not None:  # (conv_state_q, conv_state_k, conv_state_v, ssm_state)
+            convs = tuple(torch.zeros(batch, st["taps"][0].in_channels, self.conv_kernel - 1, device=device)
+                          for st in self.qkv_streams.values())
+            ssm = torch.zeros(batch, self.num_heads, self.head_dim, self.head_dim, device=device)
+            return (*convs, ssm)
         if self.conv_state_on_features:
             conv = torch.zeros(batch, (self.conv_kernel - 1) * self.conv_dim, 1, device=device)
         else:
@@ -260,17 +278,69 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
             conv.to(self.conv1d.weight.device)
             with torch.no_grad():
                 conv.weight.copy_(self.conv1d.weight[:, :, j:j + 1])
-            q = next(m for m in conv.weight_quant.modules() if isinstance(m, FixedPointPerTensorQuantizer))
-            q.bit_width = src.bit_width
-            q.load_state_dict(src.state_dict())
-            q.set_search_done(True)
+            _copy_fixed_quant(conv.weight_quant, src)
             taps.append(conv)
         taps.train(self.training)
         self.conv_taps = taps
         self.conv_state_on_features = bool(state_on_features)
 
-    def forward(self, x: torch.Tensor, conv_state: torch.Tensor, ssm_state: torch.Tensor):
-        """x [B, hidden], conv_state [B, conv_dim, K-1], ssm_state [B, heads, dk, dv]."""
+    def split_qkv_streams(self) -> None:
+        """Run q, k and v as three separate streams from the input projection
+        on, so the conv output needs no Split into q / k / v: in_proj_qkv
+        becomes in_proj_q/k/v (row slices of its weights) and every tap conv
+        three convs (channel slices; the conv is depthwise, so this is exact).
+        The conv state is split the same way: the step then takes and returns
+        (x, conv_state_q, conv_state_k, conv_state_v, ssm_state), each conv
+        state [B, C_s, K-1] (time axis 2, as in split_conv_taps()).
+
+        Call after split_conv_taps() (default layout). All weight quantizers
+        get exact copies of the calibrated ones and the activation quantizers
+        are shared, so the result is bit-identical."""
+        if self.conv_taps is None or self.conv_state_on_features:
+            raise RuntimeError("split_qkv_streams() needs split_conv_taps() (state_on_features=False) first")
+        if self.hadamard_block:
+            raise RuntimeError("split_qkv_streams() is not supported together with hadamard_block")
+        w_src = _fixed_quant_of(self.in_proj_qkv.weight_quant)
+        c_src = _fixed_quant_of(self.conv_taps[0].weight_quant)
+        bounds = {"q": (0, self.key_dim), "k": (self.key_dim, 2 * self.key_dim),
+                  "v": (2 * self.key_dim, self.conv_dim)}
+        streams = nn.ModuleDict()
+        dev = self.in_proj_qkv.weight.device
+        for name, (lo, hi) in bounds.items():
+            n = hi - lo
+            proj = _linear(self.hidden_size, n, int(w_src.bit_width), 0.0).to(dev)
+            with torch.no_grad():
+                proj.weight.copy_(self.in_proj_qkv.weight[lo:hi])
+            _copy_fixed_quant(proj.weight_quant, w_src)
+            taps = nn.ModuleList()
+            for full in self.conv_taps:
+                conv = QuantConv1d(n, n, 1, groups=n, bias=False, weight_quant=FixedPointPerTensorWeightQuant,
+                                   weight_bit_width=int(c_src.bit_width), return_quant_tensor=False).to(dev)
+                with torch.no_grad():
+                    conv.weight.copy_(full.weight[lo:hi])
+                _copy_fixed_quant(conv.weight_quant, _fixed_quant_of(full.weight_quant))
+                taps.append(conv)
+            streams[name] = nn.ModuleDict({"proj": proj, "taps": taps})
+        streams.train(self.training)
+        self.qkv_streams = streams
+
+    def _conv_stream(self, st: nn.ModuleDict, h: torch.Tensor, conv_state: torch.Tensor):
+        """One q / k / v stream: projection -> per-tap kernel-1 convs + Adds -> SiLU."""
+        new = self.qkv_quant(st["proj"](h)).unsqueeze(2)
+        taps = torch.split(self.qkv_quant(conv_state), 1, dim=2)
+        acc = None
+        for conv, tap in zip(st["taps"], [*taps, new]):
+            acc = conv(tap) if acc is None else acc + conv(tap)
+        return self.conv_act(acc), torch.cat([*taps[1:], new], dim=2)
+
+    def forward(self, x: torch.Tensor, *states: torch.Tensor):
+        """x [B, hidden], states = (conv_state [B, conv_dim, K-1], ssm_state [B, heads, dk, dv]);
+        after split_qkv_streams(): (conv_state_q, conv_state_k, conv_state_v, ssm_state).
+        Returns (y, *new states) in the same order."""
+        if self.qkv_streams is not None:
+            *conv_states, ssm_state = states
+        else:
+            conv_state, ssm_state = states
         nh, d = self.num_heads, self.head_dim
         x = self.token_quant(x)
         h = self._rotate("h", self.input_layernorm(x))
@@ -281,23 +351,28 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         # [taps[1:]..., new]. Default layout [B, C, K-1] (time axis 2); with
         # split_conv_taps(state_on_features=True) [B, (K-1)*C, 1] (feature axis 1)
         # and no window at all (one kernel-1 conv per tap).
-        qkv_new = self.qkv_quant(self.in_proj_qkv(h)).unsqueeze(2)
-        if self.conv_state_on_features:  # state = one pixel, taps one after another as features
-            taps = torch.split(self.qkv_quant(conv_state), self.conv_dim, dim=1)
-            window = None
-            conv_state_out = torch.cat([*taps[1:], qkv_new], dim=1)
+        if self.qkv_streams is not None:  # q, k, v as separate streams: no Split of the conv output
+            outs = [self._conv_stream(st, h, cs) for st, cs in zip(self.qkv_streams.values(), conv_states)]
+            (q, conv_q), (k, conv_k), (v, conv_v) = outs   # q, k, v [B, C, 1]
+            conv_state_out = (conv_q, conv_k, conv_v)
         else:
-            taps = torch.split(self.qkv_quant(conv_state), 1, dim=2)
-            window = torch.cat([*taps, qkv_new], dim=2)
-            conv_state_out = torch.cat([*taps[1:], qkv_new], dim=2)
-        if self.conv_taps is None:
-            mixed = self.conv_act(self.conv1d(window)).squeeze(2)
-        else:  # per-tap kernel-1 depthwise convs + Adds: no Concat in front of a conv
-            acc = None
-            for conv, tap in zip(self.conv_taps, [*taps, qkv_new]):
-                acc = conv(tap) if acc is None else acc + conv(tap)
-            mixed = self.conv_act(acc).squeeze(2)
-        q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=1)
+            qkv_new = self.qkv_quant(self.in_proj_qkv(h)).unsqueeze(2)
+            if self.conv_state_on_features:  # state = one pixel, taps one after another as features
+                taps = torch.split(self.qkv_quant(conv_state), self.conv_dim, dim=1)
+                window = None
+                conv_state_out = torch.cat([*taps[1:], qkv_new], dim=1)
+            else:
+                taps = torch.split(self.qkv_quant(conv_state), 1, dim=2)
+                window = torch.cat([*taps, qkv_new], dim=2)
+                conv_state_out = torch.cat([*taps[1:], qkv_new], dim=2)
+            if self.conv_taps is None:
+                mixed = self.conv_act(self.conv1d(window)).squeeze(2)
+            else:  # per-tap kernel-1 depthwise convs + Adds: no Concat in front of a conv
+                acc = None
+                for conv, tap in zip(self.conv_taps, [*taps, qkv_new]):
+                    acc = conv(tap) if acc is None else acc + conv(tap)
+                mixed = self.conv_act(acc).squeeze(2)
+            q, k, v = torch.split(mixed, [self.key_dim, self.key_dim, self.value_dim], dim=1)
         # per-head row vectors [B, heads, 1, d]: the delta rule below is MatMuls
         q = self.q_norm(q.reshape(-1, nh, 1, d))
         k = self.k_norm(k.reshape(-1, nh, 1, d))
@@ -336,6 +411,8 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         h2 = self._rotate("h2", self.post_attention_layernorm(x1))
         m = self.mlp_mul_quant(self.mlp_act(self.gate_proj(h2)) * self.up_quant(self.up_proj(h2)))
         y = self.residual2_quant(x1 + self.down_quant(self.down_proj(self._rotate("m", m))))
+        if self.qkv_streams is not None:
+            return (y, *conv_state_out, state)
         return y, conv_state_out, state
 
     def run_sequence(self, x_seq: torch.Tensor, conv_state: Optional[torch.Tensor] = None,
@@ -352,16 +429,15 @@ class QuantGatedDeltaNetDecoderStep(nn.Module):
         sum_j c_j delta_j (k_j . k), i.e. W extra dot products / axpys per
         token, and one full state update every W tokens."""
         b = x_seq.shape[0]
-        if conv_state is None:
-            conv_state, ssm_state = self.initial_state(b, x_seq.device)
+        states = self.initial_state(b, x_seq.device) if conv_state is None else (conv_state, ssm_state)
         ys, inputs = [], []
         self._window_active = state_window > 0
         try:
             for t in range(x_seq.shape[1]):
                 if collect:
-                    inputs.append((x_seq[:, t].clone(), conv_state.clone(), ssm_state.clone()))
+                    inputs.append((x_seq[:, t].clone(), *(s.clone() for s in states)))
                 self._requant_now = state_window <= 0 or (t + 1) % state_window == 0
-                y, conv_state, ssm_state = self(x_seq[:, t], conv_state, ssm_state)
+                y, *states = self(x_seq[:, t], *states)
                 ys.append(y)
         finally:
             self._window_active, self._requant_now = False, True
