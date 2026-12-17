@@ -1003,3 +1003,27 @@ class TestUncalibratedEvalGuard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@pytest.mark.parametrize("bias, done", [([0.9969], True), ([0.7, 0.3], True), ([0.0], False)])
+def test_one_element_bias_calibrates(bias, done):
+    """The bias of a 1-output Dense has one value, so it can never show two
+    unique codes: non-zero it must count as calibrated (it used to stay
+    uncalibrated forever and raise in eval mode). An all-zero one still waits."""
+    import brevitas.nn as qnn
+    from quantizers import FixedPointPerTensorBiasQuant, FixedPointPerTensorWeightQuant
+    from quantizers.fixedpoint_per_tensor import FixedPointPerTensorQuantizer
+    from quantizers.manager import QuantizerManager
+
+    QuantizerManager().reset()
+    lin = qnn.QuantLinear(8, len(bias), bias=True, weight_quant=FixedPointPerTensorWeightQuant,
+                          bias_quant=FixedPointPerTensorBiasQuant, bias_bit_width=4, return_quant_tensor=False)
+    with torch.no_grad():
+        lin.bias.copy_(torch.tensor(bias))
+    lin.train()
+    lin(torch.randn(16, 8))
+    q = next(m for n, m in lin.named_modules() if "bias_quant" in n and isinstance(m, FixedPointPerTensorQuantizer))
+    assert q.search_done_value is done
+    if done:
+        lin.eval()
+        lin(torch.randn(4, 8))  # no "not calibrated" error

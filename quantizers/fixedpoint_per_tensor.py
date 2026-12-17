@@ -589,7 +589,9 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
         recalibrates on every forward and an active one in eval mode raises.
         That is wrong for tensors that are legitimately constant, like the
         frozen all-equal weights and zero bias of `QuantAvgPool*d`
-        (`quantizers/layers.py`). Default False.
+        (`quantizers/layers.py`). Default False. (A non-zero one-element
+        weight / bias, e.g. the bias of a Dense with one output, always
+        counts as calibrated: it can never show two unique values.)
     force_signed : bool
         Always calibrate to a signed (two's complement) grid, even when the
         calibration data is all non-negative. By default the sign mode is
@@ -680,6 +682,10 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
             'signed': self.signed,
             'num_unique': num_unique,
             'search_records': search_records,
+            # a one-element weight / bias (e.g. the bias of a 1-output Dense) can
+            # never show two unique values: non-zero, it is calibrated
+            'single_param': (self.quantizer_role in ("weight", "bias") and x.numel() == 1
+                             and bool(torch.any(x != 0))),
         }
 
     def _save_calibration(self, params: Any) -> None:
@@ -690,7 +696,8 @@ class FixedPointPerTensorQuantizer(BaseQuantizer):
         self._search_result_is_signed_version = self.search_result_is_signed._version
         self._search_result_lsb_cached = int(params['lsb'])
         self._search_result_lsb_version = self.search_result_lsb._version
-        self.set_search_done(params['num_unique'] > 1 or self.constant_ok)
+        self.set_search_done(params['num_unique'] > 1 or self.constant_ok
+                             or bool(params.get('single_param', False)))
 
     def _load_calibration(self) -> Any:
         """Load calibration results, reading the cache when the buffers
