@@ -1,18 +1,17 @@
 #!/usr/bin/env python
 """Small ONNX test models for a MatMul with TWO activation inputs
-("NonConstantMatMul"): one input, two convs on it, their outputs multiplied.
+("NonConstantMatMul"): one input, two convs on it, their outputs multiplied
+directly -- no Transpose, no Reshape:
 
-    x [1, C_in, L] - Q -+- Conv_a (k_a, stride s_a, SAME) - Q - Transpose - a [1, L_a, F] -+
-                        +- Conv_b (k_b, stride s_b, SAME) - Q ------------- b [1, F, L_b] -+- MatMul - Q - y [1, L_a, L_b]
+    x [1, C_in, L] - Q -+- Conv_a (F_a filters, k_a, stride s_a) - Q - a [1, F_a, L_a] -+
+                        +- Conv_b (F_b = L_a filters, k_b, stride s_b) - Q - b [1, L_a, L_b] -+- MatMul - Q - y [1, F_a, L_b]
 
-y[i, j] = sum_f a[f, i] * b[f, j]: an attention-score-like cross-correlation
-of two conv feature maps with different stride / kernel size, contracted
-over the F conv channels (so both convs have F filters; the different strides
-make the two operands different lengths). Conv1d, so the only glue is the
-Transpose of `a` (in a pixel-by-pixel stream, a is [L_a, F] already).
+y[f, j] = sum_i a[f, i] * b[i, j]: conv_b has as many filters as conv_a has
+output positions, so its output is a mixing matrix computed from the input
+(dynamic-weight / hypernetwork style) that mixes conv_a's positions.
 Every tensor is fixed point (Quantify FixedPointQuant), weights per tensor,
-no bias. Canonical graph (checks "raise"), ONNX == torch bit for bit on 8
-random inputs.
+no bias, SAME or VALID padding (exact TF-SAME pads). Canonical graph (checks
+"raise"), ONNX == torch bit for bit on 8 random inputs.
 
 Usage:
     python scripts/export_nonconstant_matmul_examples.py --out-dir DIR [--only NAME ...]
@@ -37,29 +36,40 @@ from utils.onnx_export import export_onnx_with_io, save_for_netron
 class Example:
     name: str
     c_in: int
-    filters: int
+    f_a: int              # conv_a filters; conv_b has F_b = L_a filters
     length: int
     k_a: int = 3
     s_a: int = 1
+    pad_a: str = "same"   # "same" or "valid"
     k_b: int = 5
     s_b: int = 2
     act_bits: int = 8
     weight_bits: int = 8
     note: str = ""
 
+    @property
+    def l_a(self) -> int:
+        if self.pad_a == "same":
+            return -(-self.length // self.s_a)
+        return (self.length - self.k_a) // self.s_a + 1
+
+    @property
+    def f_b(self) -> int:
+        return self.l_a
+
 
 EXAMPLES = [
-    Example("matmul_s1_c4_f8_l16", 4, 8, 16, note="small: 4 input channels, 8 filters"),
-    Example("matmul_s2_c16_f32_l32", 16, 32, 32, note="4x the filters / channels"),
-    Example("matmul_s3_c64_f128_l64", 64, 128, 64, note="16x the filters / channels"),
+    Example("matmul_s1_fa4_fb8", 4, 4, 8, note="small: conv_a 4 filters, conv_b 8 filters"),
+    Example("matmul_s2_fa16_fb32", 16, 16, 32, note="4x: 16 / 32 filters"),
+    Example("matmul_s3_fa64_fb128", 64, 64, 128, note="16x: 64 / 128 filters"),
     # realistic but irregular
-    Example("matmul_weird_c3_f10_l20", 3, 10, 20,
-            note="3 input channels (RGB-like), 10 filters"),
-    Example("matmul_weird_c12_f44_l36_s3", 12, 44, 36, k_a=3, s_a=1, k_b=7, s_b=3, act_bits=10, weight_bits=6,
-            note="44 filters, stride 3 with kernel 7, 10-bit activations, 6-bit weights"),
-    Example("matmul_weird_c6_f24_l25_k4", 6, 24, 25, k_a=1, s_a=1, k_b=4, s_b=2, act_bits=12, weight_bits=8,
-            note="odd length 25 + even kernel 4 at stride 2 (asymmetric SAME pads), pointwise conv_a, "
-                 "12-bit activations"),
+    Example("matmul_weird_c3_fa10_fb20", 3, 10, 20,
+            note="3 input channels (RGB-like), 10 / 20 filters"),
+    Example("matmul_weird_c12_fa44_fb36_s3", 12, 44, 36, k_b=7, s_b=3, act_bits=10, weight_bits=6,
+            note="44 / 36 filters, stride 3 with kernel 7, 10-bit activations, 6-bit weights"),
+    Example("matmul_weird_c6_fa24_fb24_l25", 6, 24, 25, k_a=2, pad_a="valid", k_b=4, s_b=2, act_bits=12,
+            note="odd length 25: conv_a kernel 2 VALID (-> 24), conv_b even kernel 4 at stride 2 SAME "
+                 "(asymmetric pads, -> 13), 12-bit activations"),
 ]
 
 
@@ -71,20 +81,21 @@ class NonConstantMatMul(nn.Module):
             return qnn.QuantIdentity(act_quant=FixedPointPerTensorActivationQuant, bit_width=e.act_bits,
                                      return_quant_tensor=False)
 
-        def conv(k, s):
-            return QuantConv1d(e.c_in, e.filters, k, stride=s, padding="same", bias=False,
+        def conv(filters, k, s, pad):
+            return QuantConv1d(e.c_in, filters, k, stride=s, padding="same" if pad == "same" else 0, bias=False,
                                weight_quant=FixedPointPerTensorWeightQuant, weight_bit_width=e.weight_bits,
                                return_quant_tensor=False)
 
         self.in_quant = act()
-        self.conv_a, self.conv_b = conv(e.k_a, e.s_a), conv(e.k_b, e.s_b)
+        self.conv_a = conv(e.f_a, e.k_a, e.s_a, e.pad_a)
+        self.conv_b = conv(e.f_b, e.k_b, e.s_b, "same")
         self.a_quant, self.b_quant, self.out_quant = act(), act(), act()
 
     def forward(self, x):
         x = self.in_quant(x)
-        a = self.a_quant(self.conv_a(x))      # [1, F, L_a]
-        b = self.b_quant(self.conv_b(x))      # [1, F, L_b]
-        return self.out_quant(torch.matmul(a.transpose(1, 2), b))  # [1, L_a, L_b]
+        a = self.a_quant(self.conv_a(x))      # [1, F_a, L_a]
+        b = self.b_quant(self.conv_b(x))      # [1, L_a, L_b]
+        return self.out_quant(torch.matmul(a, b))  # [1, F_a, L_b]
 
 
 def export(e: Example, out_dir: str) -> dict:
@@ -110,11 +121,12 @@ def export(e: Example, out_dir: str) -> dict:
     shp = lambda v: [d.dim_value for d in v.type.tensor_type.shape.dim]  # noqa: E731
     convs = {n.name: {a.name: list(a.ints) for a in n.attribute if a.name in ("kernel_shape", "strides", "pads")}
              for n in model.graph.node if n.op_type == "Conv"}
-    l_a, l_b = shp(model.graph.output[0])[1:]
-    report = {**asdict(e), "input": shp(model.graph.input[0]), "output": shp(model.graph.output[0]),
+    l_b = shp(model.graph.output[0])[2]
+    report = {**asdict(e), "f_b": e.f_b, "l_a": e.l_a, "l_b": l_b,
+              "input": shp(model.graph.input[0]), "output": shp(model.graph.output[0]),
               "convs": convs, "conv_weights": sum(p.numel() for p in m.parameters()),
-              "matmul": f"[1,{l_a},{e.filters}] x [1,{e.filters},{l_b}]",
-              "matmul_macs": l_a * l_b * e.filters,
+              "matmul": f"[1,{e.f_a},{e.l_a}] x [1,{e.l_a},{l_b}]",
+              "matmul_macs": e.f_a * e.l_a * l_b,
               "ops": [f"{n.domain + '::' if n.domain else ''}{n.op_type}" for n in model.graph.node
                       if n.op_type != "Constant"],
               "onnx_equals_torch_8_inputs": exact, "onnx": path,
